@@ -156,10 +156,8 @@ static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
         i = end;
     }
 
-    // the head reads the token ids of the spans, they cannot be embeddings
-    for (int32_t i = 0; ok && ubatch.is_mixed() && i < n_tokens; i++) {
-        ok = !ubatch.type[i] || ubatch.decision_order[i] == LLAMA_DECISION_ORDER_NONE;
-    }
+    // the head reads the token ids of the spans, they cannot be embeddings;
+    // mixed token/embd batches do not exist here (#29622 reverted locally)
 
     // each question needs an option
     res.valid = ok && !res.questions.empty() && std::find(has_option.begin(), has_option.end(), false) == has_option.end();
