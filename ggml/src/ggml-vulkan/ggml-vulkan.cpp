@@ -1353,10 +1353,10 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     }
 
     if (path == FA_COOPMAT1) {
-        // The cm1 shader compiles the coopmat M dimension as 8 (see flash_attn_cm1.comp),
-        // so gate on the 8x16x16 forms. Intel Xe2 exposes only M=8 (issue #27638).
-        bool shape_ok = (f32acc && device->coopmat_support_8x16x16_f32acc) ||
-                        (!f32acc && device->coopmat_support_8x16x16_f16acc);
+        // The cm1 shader uses 16x16x16 (M=16). Accept a device that advertises either form;
+        // pipeline creation is the runtime probe, see the fallback in ggml_vk_load_shaders.
+        bool shape_ok = (f32acc && (device->coopmat_support_16x16x16_f32acc || device->coopmat_support_8x16x16_f32acc)) ||
+                        (!f32acc && (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc));
         const vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, k_type, v_type, f32acc);
         bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
 
@@ -2098,38 +2098,43 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     if (device->coopmat1_fa_support) {
-        for (auto &fa : device->pipeline_flash_attn_f32_f16) {
-            if (fa.first.path != FA_COOPMAT1) continue;
-            const uint32_t Br = fa.first.Br;
-            const uint32_t Bc = fa.first.Bc;
-            const bool aligned = fa.first.aligned;
-            const bool f32acc = fa.first.f32acc;
-            const uint32_t fa_sgs = fa.first.subgroup_size;
-            const bool fa_ds = fa.first.subgroup_size == 0;
+        try {
+            for (auto &fa : device->pipeline_flash_attn_f32_f16) {
+                if (fa.first.path != FA_COOPMAT1) continue;
+                const uint32_t Br = fa.first.Br;
+                const uint32_t Bc = fa.first.Bc;
+                const bool aligned = fa.first.aligned;
+                const bool f32acc = fa.first.f32acc;
+                const uint32_t fa_sgs = fa.first.subgroup_size;
+                const bool fa_ds = fa.first.subgroup_size == 0;
 
-            const bool bf16_kv = fa.first.k_type == GGML_TYPE_BF16;
+                const bool bf16_kv = fa.first.k_type == GGML_TYPE_BF16;
 
-            const void * spv_data;
-            size_t spv_size;
-            const char *name;
-            if (bf16_kv) {
+                const void * spv_data;
+                size_t spv_size;
+                const char *name;
+                if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-                if (!device->coopmat_bf16_support) continue;
-                spv_data = flash_attn_f32_f16_bf16_cm1_data;
-                spv_size = flash_attn_f32_f16_bf16_cm1_len;
-                name = aligned ? "flash_attn_f32_bf16_aligned_cm1" : "flash_attn_f32_bf16_cm1";
+                    if (!device->coopmat_bf16_support) continue;
+                    spv_data = flash_attn_f32_f16_bf16_cm1_data;
+                    spv_size = flash_attn_f32_f16_bf16_cm1_len;
+                    name = aligned ? "flash_attn_f32_bf16_aligned_cm1" : "flash_attn_f32_bf16_cm1";
 #else
-                continue;
+                    continue;
 #endif
-            } else {
-                if (f32acc) { spv_data = flash_attn_f32_f16_cm1_data;        spv_size = flash_attn_f32_f16_cm1_len; }
-                else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
-                name = aligned ? "flash_attn_f32_f16_aligned_cm1" : "flash_attn_f32_f16_cm1";
+                } else {
+                    if (f32acc) { spv_data = flash_attn_f32_f16_cm1_data;        spv_size = flash_attn_f32_f16_cm1_len; }
+                    else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
+                    name = aligned ? "flash_attn_f32_f16_aligned_cm1" : "flash_attn_f32_f16_cm1";
+                }
+                ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", 8,
+                                        sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
+                                        get_fa_spec_constants(fa.first), aligned ? Bc : 1, true,
+                                        !fa_ds, !fa_ds ? fa_sgs : 0);
             }
-            ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", 8,
-                                    sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
-                                    get_fa_spec_constants(fa.first), aligned ? Bc : 1, true,
-                                    !fa_ds, !fa_ds ? fa_sgs : 0);
+        } catch (const vk::SystemError& e) {
+            GGML_LOG_WARN("ggml_vulkan: coopmat1 FA pipeline creation failed (%s), falling back to scalar FA\n", e.what());
+            device->coopmat1_fa_support = false;
         }
     }
 #endif
