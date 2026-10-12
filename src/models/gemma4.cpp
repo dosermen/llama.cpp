@@ -167,8 +167,10 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         ggml_build_forward_expand(gf, inp_per_layer);
     }
 
+    inpL = build_inp_embd(model.tok_embd);
+
     // important: do not normalize weights for raw embeddings input (i.e. encoded image emdeddings)
-    inpL = build_inp_embd(model.tok_embd, sqrtf(n_embd));
+    inpL = ggml_scale(ctx0, inpL, ubatch.token ? sqrtf(n_embd) : 1.0f);
     cb(inpL, "inp_scaled", -1);
 
     // inp_pos - contains the positions
@@ -483,8 +485,7 @@ ggml_tensor * llama_model_gemma4::graph::build_inp_per_layer() {
     auto inp = std::make_unique<llm_graph_input_gemma4_ple>(model);
 
     ggml_tensor * inp_per_layer;
-    // mixed ubatch: embd rows have token id 0, same padding row as below
-    // TODO: use ggml_build_forward_select
+
     if (ubatch.token) {
         inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
         ggml_set_input(inp->tokens);

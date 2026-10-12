@@ -346,8 +346,9 @@ llama_model_lfm2::graph<iswa>::graph(const llama_model & model, const llm_graph_
 }
 
 // media entries (an image or audio prefix) are embeddings, text entries are tokens
-static bool lfm2_is_media(const llama_ubatch & ubatch, int64_t i) {
-    return ubatch.is_mixed() ? ubatch.type[i] != 0 : ubatch.token == nullptr;
+// without mixed token/embd batches (#29622 reverted locally) a ubatch is one kind
+static bool lfm2_is_media(const llama_ubatch & ubatch) {
+    return ubatch.token == nullptr;
 }
 
 // non-causal within a sequence, the media never reads the text, so it is a function of the media alone
@@ -362,7 +363,7 @@ public:
 
         std::vector<bool> is_media(n_tokens);
         for (int64_t i = 0; i < n_tokens; ++i) {
-            is_media[i] = lfm2_is_media(*ubatch, i);
+            is_media[i] = lfm2_is_media(*ubatch);
         }
 
         const auto fill_mask = [&](auto * data, auto zero, auto ninf) {
@@ -401,7 +402,8 @@ public:
         std::vector<float> data_right(n_tokens, 0.0f);
         for (int64_t i = 0; i + 1 < n_tokens; ++i) {
             const bool is_next = ubatch->seq_id[i][0] == ubatch->seq_id[i + 1][0] && ubatch->pos[i] + 1 == ubatch->pos[i + 1];
-            data_right[i]    = is_next && !(lfm2_is_media(*ubatch, i) && !lfm2_is_media(*ubatch, i + 1));
+            // without mixed batches the last media entry never sits next to text in the same ubatch
+            data_right[i]    = is_next;
             data_left[i + 1] = is_next;
         }
         ggml_backend_tensor_set(left,  data_left.data(),  0, ggml_nbytes(left));
