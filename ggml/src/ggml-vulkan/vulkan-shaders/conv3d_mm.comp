@@ -103,7 +103,7 @@ layout(constant_id = 19) const uint csh_store      = 0;
 // BS_CRS%TK == 0, and WG_SIZE == (BS_K/WM) * (BS_NPQ/WN) * subgroup_size.
 layout(constant_id = 20) const uint WM             = 32;
 layout(constant_id = 21) const uint WN             = 32;
-const uint TM = 16;
+layout(constant_id = 22) const uint TM             = 16;
 const uint TN = 16;
 const uint TK = 16;
 const uint cms_per_row = WM / TM;

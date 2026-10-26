@@ -3819,13 +3819,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         // cm1 is used only when cm2 is unavailable; capped at 64x128 (due to shared memory size).
-        // Requires 16x16x16 f16-acc since that's the fragment shape hard-coded in the shader.
+        // Requires an advertised 16x16x16 or 8x16x16 f16-acc shape; TM follows the one we have.
         // Subgroup size must be 32 or 64 (to keep WG_SIZE sane) and we need
         // subgroup_size_control to force the driver to actually use it.
         bool conv2d_use_cm1 = false;
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
         conv2d_use_cm1 = !device->coopmat2 &&
-                         device->coopmat_support && device->coopmat_support_16x16x16_f16acc &&
+                         device->coopmat_support &&
+                         (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc) &&
                          device->subgroup_size_control &&
                          (device->subgroup_size == 32 || device->subgroup_size == 64) &&
                          s != CONV_SHAPE_128x128;
@@ -3845,10 +3846,70 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             conv2d_use_cm1 = false;
         }
 
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+        // The cm1 fragment shape is a spec constant. Probe the driver with one
+        // throwaway pipeline per candidate: creation can fail when the driver rejects
+        // a shape it does not advertise. The verdict is cached on the device, the
+        // walk runs again for every lazy pipeline compile.
+        auto probe_conv_cm1_tm = [&](uint32_t tm) -> bool {
+            vk_pipeline probe = std::make_shared<vk_pipeline_struct>();
+            probe->name               = "conv2d_cm1_probe";
+            probe->push_constant_size = sizeof(vk_op_conv2d_push_constants);
+            probe->parameter_count    = 3;
+            probe->wg_denoms          = { conv2d_BS.K, 1, 1 };
+            probe->align              = 1;
+            // ids 0..6 base, 7..15 stride/pad/dil, 16 csh, 17 WM, 18 WN, 19 TM
+            std::vector<uint32_t> probe_spec = {
+                256, conv2d_BS.K, conv2d_BS.CRS, conv2d_BS.NPQ, conv2d_TS_K, use_collectives, conv2d_cm1_shmem_pad,
+                1, 1, 0, 0, 1, 1, 1, 1, 0,
+                1, 16, 16, tm,
+            };
+            bool ok = true;
+            compile_lock.unlock();  // create_pipeline_func takes compile_mutex on its own
+            try {
+                ggml_vk_create_pipeline_func(device, probe, conv2d_f32_cm1_len, conv2d_f32_cm1_data, "main", 3,
+                                             { conv2d_BS.K, 1, 1 }, probe_spec, true, true, device->subgroup_size);
+            } catch (const vk::SystemError&) {
+                ok = false;
+            }
+            compile_lock.lock();
+            // null handles destroy fine; the expired weak entry in all_pipelines is skipped at teardown
+            ggml_vk_destroy_pipeline(device->device, probe);
+            return ok;
+        };
+#endif
+
+        uint32_t conv2d_TM = 16;
+        if (conv2d_use_cm1) {
+            if (device->conv2d_cm1_tm < 0) {
+                device->conv2d_cm1_tm = 0;
+                // preferred shape first: declared 8x16x16 wins on B580 (TM16 was
+                // 3.6% slower in the A/B), 16x16x16 stays as a fallback
+                for (uint32_t tm : { 8u, 16u }) {
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+                    if (probe_conv_cm1_tm(tm)) {
+                        device->conv2d_cm1_tm = (int32_t)tm;
+                        break;
+                    }
+#endif
+                }
+                if (device->conv2d_cm1_tm == 0) {
+                    GGML_LOG_WARN("ggml_vulkan: conv2d cm1 probe rejected all fragment shapes, using scalar conv\n");
+                } else {
+                    GGML_LOG_INFO("ggml_vulkan: conv2d cm1 probe accepted fragment TM=%d\n", device->conv2d_cm1_tm);
+                }
+            }
+            if (device->conv2d_cm1_tm > 0) {
+                conv2d_TM = (uint32_t)device->conv2d_cm1_tm;
+            } else {
+                conv2d_use_cm1 = false;
+            }
+        }
+
         uint32_t conv2d_WM = 16, conv2d_WN = 16;  // cm1 subgroup tile, ignored otherwise
         if (conv2d_use_cm1) {
             conv2d_SHMEM_PAD = conv2d_cm1_shmem_pad;
-            // 16x16x16 fragments; pick WM/WN to keep WG_SIZE at 256
+            // fragment tiles; pick WM/WN to keep WG_SIZE at 256
             // (i.e. 8 subgroups for sg=32, 4 subgroups for sg=64).
             const bool sg64 = (device->subgroup_size == 64);
             switch (s) {
@@ -3905,6 +3966,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(conv2d_csh_store); \
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
+            spec_constants_cpy.push_back(conv2d_TM); \
             ggml_vk_create_pipeline( \
                 device, c.second, #name #type_suffix, \
                 name##type_suffix##spv_suffix##_len, name##type_suffix##spv_suffix##_data, "main", 3, \
@@ -3954,6 +4016,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(conv2d_csh_store); \
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
+            spec_constants_cpy.push_back(conv2d_TM); \
             ggml_vk_create_pipeline( \
                 device, c.second, "conv3d" #type_suffix, \
                 conv3d##type_suffix##spv_suffix##_len, conv3d##type_suffix##spv_suffix##_data, "main", 3, \
@@ -4786,6 +4849,17 @@ vk_device ggml_vk_get_device(size_t idx) {
                     }
                 }
 #endif
+            }
+
+            // debug override: test driver behavior with an unadvertised shape
+            if (const char * e = getenv("GGML_VULKAN_FORCE_CM_SHAPE")) {
+                uint32_t fm = 0, fn = 0, fk = 0;
+                if (sscanf(e, "%ux%ux%u", &fm, &fn, &fk) == 3 && fm > 0 && fn > 0 && fk > 0) {
+                    device->coopmat_m = fm;
+                    device->coopmat_n = fn;
+                    device->coopmat_k = fk;
+                    GGML_LOG_INFO("ggml_vulkan: GGML_VULKAN_FORCE_CM_SHAPE=%s overrides coopmat shape\n", e);
+                }
             }
 
             if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
@@ -8732,7 +8806,8 @@ static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, u
     // 128x128 isn't used with cm1 due to shared memory size; fall through to a smaller tile.
     bool allow_128x128 = true;
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-    if (!ctx->device->coopmat2 && ctx->device->coopmat_support && ctx->device->coopmat_support_16x16x16_f16acc) {
+    if (!ctx->device->coopmat2 && ctx->device->coopmat_support &&
+        (ctx->device->coopmat_support_16x16x16_f16acc || ctx->device->coopmat_support_8x16x16_f16acc)) {
         allow_128x128 = false;
     }
 #endif

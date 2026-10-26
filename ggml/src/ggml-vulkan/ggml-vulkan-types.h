@@ -737,6 +737,8 @@ struct vk_device_struct {
     bool coopmat_support_16x16x16_f32acc {};
     bool coopmat_support_8x16x16_f16acc {};
     bool coopmat_support_8x16x16_f32acc {};
+    // conv2d cm1 fragment probe: -1 = not probed, 0 = no shape accepted, else TM
+    int32_t conv2d_cm1_tm = -1;
     bool coopmat1_fa_support {};
     uint32_t coopmat_m;
     uint32_t coopmat_n;
