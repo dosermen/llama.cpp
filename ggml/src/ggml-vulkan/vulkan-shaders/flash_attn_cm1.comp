@@ -57,7 +57,7 @@ const uint v_cols = MatBc / 4 * row_split; // total cols, 4 vec4s per MatBc * nu
 const uint vsh_stride = v_cols;
 // kvsh is written only by the staging paths. When no staging path can run
 // (f16/bf16 aligned non-sparse tiles with a fully padded HSK), keep a
-// 1-element placeholder: 25968 -> 17776 bytes lets 2 workgroups fit in 48KB SLM.
+// 1-element placeholder: 25968 -> 17784 bytes lets 2 workgroups fit in 48KB SLM.
 const bool kvsh_needed = (SHMEM_STAGING != 0) || USE_DECODE_K || USE_DECODE_V ||
                          KV_bounds_check || USE_SPARSE || (HSK_pad != HSK);
 shared FLOAT_TYPEV4 kvsh[kvsh_needed ?
