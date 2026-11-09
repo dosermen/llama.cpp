@@ -389,10 +389,11 @@ llama_context::llama_context(
         }
     }
 
-    cparams.op_offload     = params.op_offload;
-    cparams.kv_unified     = params.kv_unified;
+    cparams.op_offload       = params.op_offload;
+    cparams.kv_unified       = params.kv_unified;
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.prefetch_weights = params.prefetch_weights;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -2974,6 +2975,41 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (cparams.prefetch_weights) {
+        // issue async reads for mmap-backed weights of this graph so that
+        // page faults during compute turn into background IO
+        llama_memory_ranges mr;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * src = node->src[j];
+                if (!src) {
+                    break;
+                }
+                if (!src->data || !src->buffer || !ggml_backend_buffer_is_host(src->buffer)) {
+                    continue;
+                }
+                // routed experts (_exps) are read sparsely, prefetching them
+                // fully would over-read the whole MoE block; _shexp stays
+                if (strstr(src->name, "exps")) {
+                    continue;
+                }
+                // get_rows reads a few rows only, prefetching the whole
+                // table (e.g. token_embd) would over-read by orders of magnitude
+                if (node->op == GGML_OP_GET_ROWS && j == 0) {
+                    continue;
+                }
+                if (!model.is_mmap_tensor(src)) {
+                    continue;
+                }
+                mr.push_back({ src->data, ggml_nbytes(src) });
+            }
+        }
+        if (!mr.empty()) {
+            llama_prefetch_async(std::move(mr)); // fire-and-forget: overlaps IO with compute
+        }
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -4283,6 +4319,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.prefetch_weights            =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

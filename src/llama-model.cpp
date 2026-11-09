@@ -2888,6 +2888,24 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
     return res;
 }
 
+bool llama_model::is_mmap_tensor(const struct ggml_tensor * t) const {
+    if (!t || !t->data) {
+        return false;
+    }
+    const uint8_t * ptr  = (const uint8_t *) t->data;
+    const uint8_t * pend = ptr + ggml_nbytes(t);
+    for (const auto & m : pimpl->mappings) {
+        const uint8_t * base = (const uint8_t *) m->addr();
+        if (!base) {
+            continue;
+        }
+        if (ptr >= base && pend <= base + m->size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const {
     return hparams.is_swa(il) ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
 }

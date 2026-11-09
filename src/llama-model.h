@@ -994,6 +994,9 @@ struct llama_model {
     // same, for the keys of the lightning indexer
     virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
 
+    // whether the tensor data lies entirely within one of the model's mmap regions
+    bool is_mmap_tensor(const struct ggml_tensor * t) const;
+
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
 

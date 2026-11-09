@@ -7,6 +7,9 @@
 #include <cstring>
 #include <climits>
 #include <cstdlib>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
@@ -909,6 +912,49 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+// issue the prefetch from a background thread so that IO overlaps with
+// compute; if a new request arrives while one is in flight, the old one
+// is dropped (latest wins)
+void llama_prefetch_async(llama_memory_ranges mr) {
+    if (mr.empty()) {
+        return;
+    }
+    struct worker {
+        std::mutex mutex;
+        std::condition_variable cv;
+        llama_memory_ranges pending;
+        bool has_pending = false;
+        bool stop = false;
+        std::thread thread;
+    };
+    static worker * w = [] {
+        worker * x = new worker(); // never joined: the prefetch must outlive callers
+        x->thread = std::thread([x]() {
+            for (;;) {
+                llama_memory_ranges job;
+                {
+                    std::unique_lock<std::mutex> lock(x->mutex);
+                    x->cv.wait(lock, [x] { return x->has_pending || x->stop; });
+                    if (x->stop) {
+                        return;
+                    }
+                    job = std::move(x->pending);
+                    x->pending.clear();
+                    x->has_pending = false;
+                }
+                llama_prefetch(std::move(job));
+            }
+        });
+        return x;
+    }();
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        w->pending = std::move(mr);
+        w->has_pending = true;
+    }
+    w->cv.notify_one();
 }
 
 size_t llama_path_max() {
