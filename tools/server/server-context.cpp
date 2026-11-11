@@ -3623,6 +3623,12 @@ private:
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
         }
 
+        // a slot can be released while the batch is still being filled (e.g. on std::bad_alloc),
+        // drop the partial batch so it is rebuilt on the next iteration instead of failing below
+        if (!batch.slot_batched && batch.size() > 0) {
+            batch.clear();
+        }
+
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
         if (batch.slot_batched) {

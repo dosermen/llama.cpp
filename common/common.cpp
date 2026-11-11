@@ -1700,6 +1700,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
+    mparams.chunk_readahead = params.chunk_readahead;
+    mparams.chunk_qd        = params.chunk_qd;
+
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {

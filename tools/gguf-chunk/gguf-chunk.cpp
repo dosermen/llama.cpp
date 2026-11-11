@@ -4,6 +4,8 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include "chunk_io.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -105,6 +107,8 @@ static std::string default_out_dir(const std::string & input) {
     }
     return out + ".chunks";
 }
+
+static bool write_index(const std::string & dir, uint64_t chunk_size, const json & manifest);
 
 static int cmd_split(const std::string & input, std::string out_dir, uint64_t chunk_size, int64_t hot_layers) {
     if (chunk_size == 0 || chunk_size > MAX_CHUNK_SIZE || chunk_size % 4096 != 0) {
@@ -300,6 +304,12 @@ static int cmd_split(const std::string & input, std::string out_dir, uint64_t ch
             ggml_free(ctx_meta);
             return 1;
         }
+    }
+    if (!write_index(out_dir, chunk_size, manifest)) {
+        fprintf(stderr, "error: cannot write %s/index.bin\n", out_dir.c_str());
+        gguf_free(ctx_gguf);
+        ggml_free(ctx_meta);
+        return 1;
     }
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -594,11 +604,174 @@ static int cmd_reasm(const std::string & chunks_dir, const std::string & out_pat
     return 1;
 }
 
+// binary twin of manifest.json so the core loader needs no json parser
+// (little endian; magic, version, n_tensors, chunk_size, then records)
+static bool write_index(const std::string & dir, uint64_t chunk_size, const json & manifest) {
+    const auto & tensors = manifest["tensors"];
+    std::ofstream f(dir + "/index.bin", std::ios::binary | std::ios::trunc);
+    if (!f) {
+        return false;
+    }
+    const char magic[8] = {'G', 'G', 'U', 'F', 'C', 'H', 'K', 0};
+    const uint32_t version = 1;
+    const uint32_t n = (uint32_t) tensors.size();
+    const uint64_t source_size = manifest.value("source_size", (uint64_t) 0);
+    f.write(magic, 8);
+    f.write((const char *) &version, 4);
+    f.write((const char *) &n, 4);
+    f.write((const char *) &chunk_size, 8);
+    f.write((const char *) &source_size, 8);
+    for (const auto & j : tensors) {
+        const std::string name  = j.at("name").get<std::string>();
+        const uint32_t    nlen  = (uint32_t) name.size();
+        const uint64_t    size  = j.at("size").get<uint64_t>();
+        const uint64_t    c0    = j.at("chunks").at(0).at("id").get<uint64_t>();
+        const uint32_t    tier  = j.at("chunks").at(0).at("tier").get<std::string>() == "cold" ? 1 : 0;
+        f.write((const char *) &nlen, 4);
+        f.write(name.data(), name.size());
+        f.write((const char *) &size, 8);
+        f.write((const char *) &c0, 8);
+        f.write((const char *) &tier, 4);
+    }
+    return (bool) f;
+}
+
+static int cmd_readbench(const std::string & chunks_dir, bool verify, bool use_index, bool use_range) {
+    uint64_t chunk_size = DEFAULT_CHUNK_SIZE;
+    std::vector<chunk_io_tensor> ts;
+    json manifest;
+
+    if (!use_index || verify) {
+        std::ifstream fm(chunks_dir + "/manifest.json", std::ios::binary);
+        if (!fm) {
+            fprintf(stderr, "error: cannot open %s/manifest.json\n", chunks_dir.c_str());
+            return 1;
+        }
+        try {
+            fm >> manifest;
+        } catch (const std::exception & e) {
+            fprintf(stderr, "error: bad manifest: %s\n", e.what());
+            return 1;
+        }
+        if (manifest.value("version", 0) != 1) {
+            fprintf(stderr, "error: unsupported manifest version\n");
+            return 1;
+        }
+    }
+
+    if (use_index) {
+        uint64_t source_size = 0;
+        if (!chunk_load_index(chunks_dir, chunk_size, source_size, ts)) {
+            return 1;
+        }
+        if (verify && ts.size() != manifest["tensors"].size()) {
+            fprintf(stderr, "error: index has %zu tensors, manifest %zu\n",
+                    ts.size(), manifest["tensors"].size());
+            return 1;
+        }
+    } else {
+        chunk_size = manifest.value("chunk_size", DEFAULT_CHUNK_SIZE);
+        for (const auto & j : manifest["tensors"]) {
+            chunk_io_tensor t;
+            t.name  = j.at("name").get<std::string>();
+            t.off   = j.at("off").get<uint64_t>();
+            t.size  = j.at("size").get<uint64_t>();
+            const auto & c0 = j.at("chunks").at(0);
+            t.tier   = c0.at("tier").get<std::string>() == "cold" ? 1 : 0;
+            t.chunk0 = c0.at("id").get<uint64_t>();
+            ts.push_back(std::move(t));
+        }
+    }
+
+    uint64_t max_size = 0;
+    uint64_t total = 0;
+    for (const auto & t : ts) {
+        max_size = std::max(max_size, t.size);
+        total   += t.size;
+    }
+
+    chunk_reader rd;
+    rd.set_index(chunk_size, ts);
+    if (!rd.open(chunks_dir)) {
+        return 1;
+    }
+
+    std::vector<char> buf(max_size);
+    size_t n_ok = 0, n_fail = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const bool ok_read = use_range
+            ? rd.read_range(i, 0, ts[i].size, buf.data())
+            : rd.read_tensor(i, buf.data());
+        if (!ok_read) {
+            fprintf(stderr, "FAIL read %s\n", ts[i].name.c_str());
+            n_fail++;
+            continue;
+        }
+        if (verify) {
+            sha256_hex h;
+            h.update(buf.data(), (size_t) ts[i].size);
+            if (h.hex() != manifest["tensors"][i].at("sha256").get<std::string>()) {
+                fprintf(stderr, "FAIL sha256 %s\n", ts[i].name.c_str());
+                n_fail++;
+                continue;
+            }
+        }
+        n_ok++;
+        if ((i + 1) % 64 == 0 || i + 1 == ts.size()) {
+            printf("  read %zu/%zu, %.1f GiB\n", i + 1, ts.size(),
+                   (double) rd.bytes_read() / (1024.0 * 1024.0 * 1024.0));
+            fflush(stdout);
+        }
+    }
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double mbs  = secs > 0 ? (double) rd.bytes_read() / (1024.0 * 1024.0) / secs : 0.0;
+    printf("read-bench: %zu tensors, %.2f GiB, %.1f s -> %.1f MB/s (direct io, %s, %s, %s)\n",
+           ts.size(), (double) total / (1024.0 * 1024.0 * 1024.0), secs, mbs,
+           use_index ? "index.bin" : "manifest",
+           use_range ? "read_range" : "read_tensor",
+           verify ? "sha256 ok" : "no verify");
+    printf("  opens: %" PRIu64 ", read: %" PRIu64 " bytes, ok %zu, fail %zu\n",
+           rd.files_opened(), rd.bytes_read(), n_ok, n_fail);
+    return n_fail == 0 ? 0 : 1;
+}
+
+// write index.bin for an existing folder that only has manifest.json
+static int cmd_reindex(const std::string & chunks_dir) {
+    std::ifstream fm(chunks_dir + "/manifest.json", std::ios::binary);
+    if (!fm) {
+        fprintf(stderr, "error: cannot open %s/manifest.json\n", chunks_dir.c_str());
+        return 1;
+    }
+    json manifest;
+    try {
+        fm >> manifest;
+    } catch (const std::exception & e) {
+        fprintf(stderr, "error: bad manifest: %s\n", e.what());
+        return 1;
+    }
+    if (manifest.value("version", 0) != 1) {
+        fprintf(stderr, "error: unsupported manifest version\n");
+        return 1;
+    }
+    const uint64_t chunk_size = manifest.value("chunk_size", DEFAULT_CHUNK_SIZE);
+    if (!write_index(chunks_dir, chunk_size, manifest)) {
+        fprintf(stderr, "error: cannot write %s/index.bin\n", chunks_dir.c_str());
+        return 1;
+    }
+    printf("index: %zu tensors -> %s/index.bin\n", manifest["tensors"].size(), chunks_dir.c_str());
+    return 0;
+}
+
 static void usage(const char * argv0) {
     printf("usage:\n");
     printf("  %s split <input.gguf> [-o <dir>] [-c <chunk_size>] [-l <hot_layers>]\n", argv0);
     printf("  %s verify <chunks_dir> [input.gguf]\n", argv0);
     printf("  %s reasm <chunks_dir> <out.gguf>\n", argv0);
+    printf("  %s read-bench <chunks_dir> [--no-verify]\n", argv0);
+    printf("  %s reindex <chunks_dir>\n", argv0);
     printf("\n");
     printf("  -o  output dir (default: <input>.chunks)\n");
     printf("  -c  chunk size in bytes, multiple of 4096 (default 1048576)\n");
@@ -663,6 +836,37 @@ int main(int argc, char ** argv) {
             return 1;
         }
         return cmd_reasm(argv[2], argv[3]);
+    }
+
+    if (cmd == "read-bench") {
+        if (argc < 3) {
+            usage(argv[0]);
+            return 1;
+        }
+        bool verify = true;
+        bool use_index = false;
+        bool use_range = false;
+        for (int i = 3; i < argc; ++i) {
+            if (std::string(argv[i]) == "--no-verify") {
+                verify = false;
+            } else if (std::string(argv[i]) == "--index") {
+                use_index = true;
+            } else if (std::string(argv[i]) == "--range") {
+                use_range = true;
+            } else {
+                fprintf(stderr, "error: unknown argument %s\n", argv[i]);
+                return 1;
+            }
+        }
+        return cmd_readbench(argv[2], verify, use_index, use_range);
+    }
+
+    if (cmd == "reindex") {
+        if (argc < 3) {
+            usage(argv[0]);
+            return 1;
+        }
+        return cmd_reindex(argv[2]);
     }
 
     usage(argv[0]);

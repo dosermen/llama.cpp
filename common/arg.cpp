@@ -2773,6 +2773,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREFETCH_WEIGHTS"));
     add_opt(common_arg(
+        {"--chunk-readahead"}, "N",
+        string_format("chunk folder: chunks staged ahead of the current tensor (default: %d, 0 = off)", params.chunk_readahead),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4096) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.chunk_readahead = value;
+        }
+    ).set_env("LLAMA_ARG_CHUNK_READAHEAD"));
+    add_opt(common_arg(
+        {"--chunk-qd"}, "N",
+        string_format("chunk folder: parallel direct reads (default: %d, 1 = single thread)", params.chunk_qd),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.chunk_qd = value;
+        }
+    ).set_env("LLAMA_ARG_CHUNK_QD"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
