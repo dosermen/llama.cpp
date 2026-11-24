@@ -15,7 +15,9 @@
 // caps such a streaming read well below the coalesced-global rate
 // (see opencl_q6k_gemv_o4_shipped / x2-90 roofline notes).
 
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #ifdef cl_qcom_reqd_sub_group_size
 #pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable

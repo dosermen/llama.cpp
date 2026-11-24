@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 // v = { mp, L, d }
 inline uint fastdiv(uint n, uint4 v) {

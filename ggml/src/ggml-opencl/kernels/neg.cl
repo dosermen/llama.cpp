@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 kernel void kernel_neg_f32(
         global const float * src0,

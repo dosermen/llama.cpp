@@ -1,5 +1,7 @@
 #ifdef USE_FP16
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 #define T_FLOAT half
 #define T_FLOAT4 half4
 #define VSTORE_T_FLOAT4(data, offset, p) vstore_half4_rte(data, offset, p)
@@ -10,7 +12,9 @@
 #endif
 
 #if defined(cl_qcom_reqd_sub_group_size)
+#ifdef cl_qcom_reqd_sub_group_size
 #pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
+#endif
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #else
 #define REQD_SUBGROUP_SIZE_128

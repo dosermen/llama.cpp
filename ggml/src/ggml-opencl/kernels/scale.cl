@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 kernel void kernel_scale_f32(
         global float * src0,

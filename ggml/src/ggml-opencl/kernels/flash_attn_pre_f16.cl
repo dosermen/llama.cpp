@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 __kernel void flash_attn_kv_pad_f16(
     const global void * k_void, ulong k_offset,

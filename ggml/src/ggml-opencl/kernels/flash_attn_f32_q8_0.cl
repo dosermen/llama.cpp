@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 #ifdef cl_khr_integer_dot_product
 #pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable
 #define FA_HAVE_INT_DOT 1
@@ -8,7 +10,9 @@
 #pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
 #define HAS_SUBGROUP_SHUFFLE 1
 #elif defined(cl_qcom_subgroup_shuffle)
+#ifdef cl_qcom_subgroup_shuffle
 #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#endif
 #define HAS_SUBGROUP_SHUFFLE 1
 // Adreno compilers that expose only cl_qcom_subgroup_shuffle do not declare the KHR
 // name, so calling it is an implicit declaration and the program fails to build.
@@ -321,7 +325,9 @@ __kernel void flash_attn_f32_q8_0_q1(
 #ifdef cl_intel_subgroups
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #else
+#ifdef cl_khr_subgroups
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#endif
 #endif
 
 #ifdef cl_qcom_reqd_sub_group_size

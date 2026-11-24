@@ -23,7 +23,9 @@
 // lm_head weight is streamed with little reuse where coalesced global beats the
 // Adreno texture cache.
 
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #ifdef cl_qcom_reqd_sub_group_size
 #pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable

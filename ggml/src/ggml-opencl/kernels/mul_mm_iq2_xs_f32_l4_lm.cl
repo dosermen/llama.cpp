@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #ifdef cl_intel_required_subgroup_size
 #define INTEL_GPU 1

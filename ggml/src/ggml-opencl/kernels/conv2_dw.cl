@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 kernel void kernel_conv2d_dw_f32_f32(
         global const float * weights,

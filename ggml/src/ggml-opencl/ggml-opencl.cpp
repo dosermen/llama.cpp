@@ -52,6 +52,13 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <tuple>
 #include <unordered_set>
 
+static void ocl_trace(const char * msg) {
+    const char * path = getenv("GGML_OPENCL_TRACE");
+    if (!path) return;
+    FILE * f = fopen(path, "a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -713,7 +720,9 @@ struct ggml_backend_opencl_context {
     size_t  image2d_max_width;
     size_t  image2d_max_height;
 
+#if CL_TARGET_OPENCL_VERSION >= 200
     cl_device_svm_capabilities svm_caps;
+#endif
 
     cl_context context;
     cl_command_queue queue;
@@ -1256,8 +1265,12 @@ struct ggml_backend_opencl_context {
                 info.evt, CL_PROFILING_COMMAND_START, sizeof(cl_ulong), &cmd_start, NULL));
             CL_CHECK(clGetEventProfilingInfo(
                 info.evt, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &cmd_end, NULL));
+#ifdef CL_PROFILING_COMMAND_COMPLETE
             CL_CHECK(clGetEventProfilingInfo(
                 info.evt, CL_PROFILING_COMMAND_COMPLETE, sizeof(cl_ulong), &cmd_complete, NULL));
+#else
+            cmd_complete = cmd_end;
+#endif
             CL_CHECK(clReleaseEvent(info.evt));
             info.evt = nullptr;
 
@@ -1603,6 +1616,7 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
     program_size = strlen(program_buffer);
 
     const int max_attempts = retry_queue ? 3 : 1;
+    ocl_trace("TRACE build_ex: before clCreateProgramWithSource");
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         p = clCreateProgramWithSource(ctx, 1, (const char**)&program_buffer, &program_size, &err);
         if(err < 0) {
@@ -1611,8 +1625,10 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
             return NULL;
         }
 
+        ocl_trace("TRACE build_ex: before clBuildProgram");
         err = clBuildProgram(p, 0, NULL, compile_opts.c_str(), NULL, NULL);
         if (err == CL_SUCCESS) {
+            ocl_trace("TRACE build_ex: clBuildProgram OK");
             return p;
         }
 
@@ -1972,11 +1988,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     if (backend_ctx->kernels_loaded) {
         return;
     }
+    ocl_trace("TRACE load_cl_kernels: enter");
 
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
     const std::string opencl_c_std = "CL" + std::to_string(backend_ctx->opencl_c_version.major) +
-                                   "." + std::to_string(backend_ctx->opencl_c_version.minor);
+                                     "." + std::to_string(backend_ctx->opencl_c_version.minor);
+    ocl_trace("TRACE load_cl_kernels: before first program");
 
     GGML_LOG_INFO("ggml_opencl: loading OpenCL kernels");
 
@@ -9021,6 +9039,7 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
         backend_ctx->image2d_max_width, backend_ctx->image2d_max_height);
     GGML_LOG_INFO("ggml_opencl: device max workgroup size: %zu\n",
         backend_ctx->max_workgroup_size);
+#if CL_TARGET_OPENCL_VERSION >= 200
     GGML_LOG_INFO("ggml_opencl: SVM coarse grain buffer support: %s\n",
         backend_ctx->svm_caps & CL_DEVICE_SVM_COARSE_GRAIN_BUFFER ? "true" : "false");
     GGML_LOG_INFO("ggml_opencl: SVM fine grain buffer support: %s\n",
@@ -9029,6 +9048,7 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
         backend_ctx->svm_caps & CL_DEVICE_SVM_FINE_GRAIN_SYSTEM ? "true" : "false");
     GGML_LOG_INFO("ggml_opencl: SVM atomics support: %s\n",
         backend_ctx->svm_caps & CL_DEVICE_SVM_ATOMICS ? "true" : "false");
+#endif
     GGML_LOG_INFO("ggml_opencl: cl_qcom_subgroup_shuffle support: %s\n",
         backend_ctx->has_qcom_subgroup_shuffle ? "true" : "false");
 
@@ -9068,6 +9088,13 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
     GGML_ASSERT(dev_ctx->platform);
     GGML_ASSERT(dev_ctx->device);
 
+    // fork: select legacy devices by name substring (all share the "GPUOpenCL" backend name)
+    const char * dev_name_filter = getenv("GGML_OPENCL_DEVICE_NAME");
+    if (dev_name_filter && !strstr(dev_ctx->device_name.c_str(), dev_name_filter)) {
+        GGML_LOG_WARN("ggml_opencl: skip device '%s' (GGML_OPENCL_DEVICE_NAME filter)\n", dev_ctx->device_name.c_str());
+        return false;
+    }
+
     if (strstr(dev_ctx->device_name.c_str(), "Adreno") ||
         strstr(dev_ctx->device_name.c_str(), "Qualcomm") ||
         strstr(dev_ctx->device_version.c_str(), "Adreno")) {
@@ -9080,6 +9107,10 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         }
     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
+    } else if (strstr(dev_ctx->device_version.c_str(), "AMD-APP") ||
+               strstr(dev_ctx->device_name.c_str(), "AMD")) {
+        // legacy AMD (TeraScale): generic path, kernels ported for OpenCL 1.2 without fp16/subgroups
+        dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
     } else {
         GGML_LOG_WARN("ggml_opencl: unsupported GPU '%s'.\n", dev_ctx->device_name.c_str());
         dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
@@ -9088,9 +9119,9 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
 
     ggml_cl_version platform_version = get_opencl_platform_version(dev_ctx->platform);
 
-    // Check device OpenCL version, OpenCL 2.0 or above is required
+    // Check device OpenCL version, OpenCL 2.0 or above is required (1.2 allowed for legacy AMD)
     ggml_cl_version opencl_c_version = get_opencl_c_version(platform_version, dev_ctx->device);
-    if (opencl_c_version.major < 2) {
+    if (opencl_c_version.major < 2 && dev_ctx->gpu_family != GPU_FAMILY::UNKNOWN) {
         GGML_LOG_WARN("ggml_opencl: OpenCL 2.0 or above is required\n");
         return false;
     }
@@ -9110,9 +9141,9 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
     CL_CHECK(clGetDeviceInfo(dev_ctx->device, CL_DEVICE_EXTENSIONS, ext_str_size, ext_buffer.data(), NULL));
     ext_buffer[ext_str_size] = '\0';
 
-    // Check if ext_buffer contains cl_khr_fp16
+    // Check if ext_buffer contains cl_khr_fp16 (not required for legacy AMD: ported kernels use vload_half)
     bool fp16_support = strstr(ext_buffer.data(), "cl_khr_fp16") != NULL;
-    if (!fp16_support) {
+    if (!fp16_support && dev_ctx->gpu_family != GPU_FAMILY::UNKNOWN) {
         GGML_LOG_WARN("ggml_opencl: device does not support FP16\n");
         return false;
     }
@@ -9139,6 +9170,7 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
 
 // Initialize device if it is supported (returns nullptr if it is not).
 static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+    ocl_trace("TRACE ggml_cl_init: enter");
     GGML_ASSERT(dev);
     GGML_ASSERT(dev->context);
 
@@ -9246,7 +9278,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_IMAGE2D_MAX_HEIGHT, sizeof(size_t), &backend_ctx->image2d_max_height, NULL));
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size_t), &backend_ctx->max_workgroup_size, NULL));
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(cl_ulong), &backend_ctx->local_mem_size, NULL));
+#if CL_TARGET_OPENCL_VERSION >= 200
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_SVM_CAPABILITIES, sizeof(cl_device_svm_capabilities), &backend_ctx->svm_caps, 0));
+#endif
 
     if (opencl_c_version.major >= 3) {
         // Assume it is not available for 3.0, since it is optional in 3.0.
@@ -9256,10 +9290,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
         CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT, sizeof(cl_bool),
                                  &backend_ctx->non_uniform_workgroups, 0));
 #endif
-    } else {
-        GGML_ASSERT(opencl_c_version.major == 2);
+    } else if (opencl_c_version.major == 2) {
         // Non-uniform workgroup sizes is mandatory feature in v2.x.
         backend_ctx->non_uniform_workgroups = true;
+    } else {
+        // legacy OpenCL 1.2: non-uniform workgroups are not part of 1.2, uniform only
+        backend_ctx->non_uniform_workgroups = false;
     }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -17630,13 +17666,17 @@ static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer
 }
 
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
+    ocl_trace("TRACE buffer_alloc: enter");
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
+    ocl_trace("TRACE buffer_alloc: after ggml_cl_init");
 
     if (!backend_ctx->program_cache_initialized) {
         backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
         backend_ctx->program_cache_initialized = true;
     }
+    ocl_trace("TRACE buffer_alloc: after cache_init");
     load_cl_kernels(backend_ctx);
+    ocl_trace("TRACE buffer_alloc: after load_cl_kernels");
 
     // clCreateBuffer returns -61 for size 0
     size = std::max(size, (size_t)1);
@@ -17762,8 +17802,10 @@ static void ggml_backend_opencl_device_get_memory(ggml_backend_dev_t dev, size_t
     // OpenCL does not provide reliable currently-free device memory.
     // Use total/global memory as a best-effort upper bound.
     // Improved safety: Reduce by a 1GiB extra margin for common --fit
+    // fork: 1GiB margin yields 0 free on 1GiB legacy devices; use total/4 there
     *total = dev_ctx->global_mem_size;
-    *free  = *total > opencl_extra_margin ? *total - opencl_extra_margin : 0;
+    size_t margin = *total > opencl_extra_margin ? opencl_extra_margin : *total / 4;
+    *free  = *total > margin ? *total - margin : 0;
 }
 
 static enum ggml_backend_dev_type ggml_backend_opencl_device_get_type(ggml_backend_dev_t dev) {

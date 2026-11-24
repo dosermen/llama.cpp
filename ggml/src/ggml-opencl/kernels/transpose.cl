@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 // 16-bit transpose, loading/storing a 4x4 tile of elements
 kernel void kernel_transpose_16(

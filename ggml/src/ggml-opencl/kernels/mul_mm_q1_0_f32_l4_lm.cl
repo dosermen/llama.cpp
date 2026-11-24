@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 // LOAD_VEC_A is 8 because one q1_0 quant byte expands to 8 weights along K.
 #define LOAD_VEC_A 8

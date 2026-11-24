@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 //------------------------------------------------------------------------------
 // add_id(gate) + add_id(up) + swiglu_oai, fused

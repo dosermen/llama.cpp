@@ -1,9 +1,13 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #ifdef cl_intel_subgroups
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #else
+#ifdef cl_khr_subgroups
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#endif
 #endif
 
 #ifdef cl_intel_required_subgroup_size
@@ -12,7 +16,9 @@
 #define REQD_SUBGROUP_SIZE_16 __attribute__((intel_reqd_sub_group_size(16)))
 #define REQD_SUBGROUP_SIZE_32 __attribute__((intel_reqd_sub_group_size(32)))
 #elif defined(cl_qcom_reqd_sub_group_size)
+#ifdef cl_qcom_reqd_sub_group_size
 #pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
+#endif
 #define ADRENO_GPU 1
 #define REQD_SUBGROUP_SIZE_64  __attribute__((qcom_reqd_sub_group_size("half")))
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
@@ -22,7 +28,9 @@
 #pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
 #define HAS_SUBGROUP_SHUFFLE 1
 #elif defined(cl_qcom_subgroup_shuffle)
+#ifdef cl_qcom_subgroup_shuffle
 #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#endif
 #define HAS_SUBGROUP_SHUFFLE 1
 // Adreno compilers that expose only cl_qcom_subgroup_shuffle do not declare the KHR
 // name, so calling it is an implicit declaration and the program fails to build.
@@ -185,7 +193,9 @@ kernel void kernel_mul_mat_f16_f32_l4_dr(
 #define MUL_MAT_F16_F32_L4_DR_LS_R2_MAX 8
 
 #ifdef ADRENO_GPU
+#ifdef cl_qcom_subgroup_shuffle
 #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#endif
 #define sub_group_shuffle_xor(val, mask) qcom_sub_group_shuffle_xor((val), (mask), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, 0.0f)
 
 REQD_SUBGROUP_SIZE_64
