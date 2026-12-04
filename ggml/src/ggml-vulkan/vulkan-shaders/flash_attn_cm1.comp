@@ -61,11 +61,12 @@ const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatBr) / 4 + 2;
 const uint v_cols = MatBc / 4 * row_split; // total cols, 4 vec4s per MatBc * number of subgroups
 const uint vsh_stride = v_cols;
-// kvsh is written only by the staging paths. When no staging path can run
-// (f16/bf16 aligned non-sparse tiles with a fully padded HSK), keep a
-// 1-element placeholder: 25968 -> 17784 bytes lets 2 workgroups fit in 48KB SLM.
+// kvsh is written by the staging paths and by GATHER_KV (which includes
+// USE_KV_ROWS). When no such path can run (f16/bf16 aligned non-sparse,
+// non-kv_rows tiles with a fully padded HSK), keep a 1-element placeholder:
+// 25968 -> 17784 bytes lets 2 workgroups fit in 48KB SLM.
 const bool kvsh_needed = (SHMEM_STAGING != 0) || USE_DECODE_K || USE_DECODE_V ||
-                         KV_bounds_check || USE_SPARSE || (HSK_pad != HSK);
+                         KV_bounds_check || USE_SPARSE || USE_KV_ROWS || (HSK_pad != HSK);
 shared FLOAT_TYPEV4 kvsh[kvsh_needed ?
                          ((kvsh_stride >= vsh_stride) ? (Bc * kvsh_stride) : (Bc * vsh_stride)) : 1];
 
