@@ -1,3 +1,11 @@
 # Keep PowerShell scripts with native CRLF line endings on checkout,
 # normalized to LF inside the repository.
 *.ps1 text eol=crlf
+
+# Upstream commits these two with CRLF already inside the blob, so the rule
+# above would make the working tree look modified forever: with `text` set,
+# git normalizes the CRLF on disk to LF and compares that against a blob that
+# still holds CRLF. Turn the conversion off for them instead of rewriting
+# upstream's bytes.
+examples/sycl/win-check-dlls.ps1 -text
+scripts/build-profile.ps1 -text
