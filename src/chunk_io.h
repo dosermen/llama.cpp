@@ -22,6 +22,7 @@ struct chunk_io_tensor {
     uint64_t    size = 0; // tensor size in bytes
     uint64_t    chunk0 = 0; // global id of first chunk file
     int         tier = 0;   // 0 = hot/, 1 = cold/
+    std::string raw;        // non-empty: the whole tensor is this file, read it as is
 };
 
 // read <dir>/index.bin (binary twin of manifest.json, no json dependency)
@@ -85,6 +86,7 @@ private:
     };
 
     bool read_chunk_raw(uint64_t id, const std::string & tier, uint64_t len, void * buf);
+    bool read_raw(const chunk_io_tensor & t, uint64_t offs, uint64_t len, void * dst);
     void * acquire_fd(const std::string & path);
     void release_fd(void * h);
     void close_all();

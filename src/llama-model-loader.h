@@ -50,6 +50,9 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
+
+        // folder mode raw tier: the whole tensor is that file, so it starts at offset 0
+        llama_tensor_weight(ggml_tensor * tensor, uint16_t idx, size_t offs) : idx(idx), offs(offs), tensor(tensor) {}
     };
 
     // custom comparator to sort weights more nicely by layer
@@ -115,9 +118,33 @@ struct llama_model_loader {
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
+        // folder mode: the tensor lives in its own file of the raw tier, so it is
+        // mapped from there instead of from the chunk folder header
+        void add_raw(const std::string & name, uint32_t idx, size_t size) {
+            ranges[idx].emplace_back(0, size);
+            tensors.insert(name);
+            raw_names.insert(name);
+        }
+
+        bool is_raw(const std::string & name) const {
+            return raw_names.count(name) > 0;
+        }
+
+        // names of lazy tensors that have no raw file to map
+        std::vector<std::string> without_raw() const {
+            std::vector<std::string> out;
+            for (const auto & name : tensors) {
+                if (raw_names.count(name) == 0) {
+                    out.push_back(name);
+                }
+            }
+            return out;
+        }
+
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
+        std::set<std::string>                  raw_names;
     } lazy;
 
     llama_files files;

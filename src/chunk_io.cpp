@@ -89,7 +89,7 @@ bool chunk_load_index(const std::string & dir, uint64_t & chunk_size, uint64_t &
     char magic[8] = {};
     uint32_t version = 0, n_tensors = 0;
     bool ok = rd(magic, 8) && std::memcmp(magic, "GGUFCHK", 7) == 0 &&
-              rd_u32(version) && version == 1 &&
+              rd_u32(version) && (version == 1 || version == 2) &&
               rd_u32(n_tensors) &&
               rd_u64(chunk_size) &&
               rd_u64(source_size);
@@ -107,6 +107,14 @@ bool chunk_load_index(const std::string & dir, uint64_t & chunk_size, uint64_t &
             }
             ok = ok && rd_u64(t.size) && rd_u64(t.chunk0) && rd_u32(tier);
             t.tier = tier == 0 ? 0 : 1;
+            if (ok && version >= 2) {
+                uint32_t raw_len = 0;
+                ok = rd_u32(raw_len) && raw_len < 4096;
+                if (ok && raw_len > 0) {
+                    t.raw.resize(raw_len);
+                    ok = rd(&t.raw[0], raw_len);
+                }
+            }
             if (ok) {
                 out.push_back(std::move(t));
             }
@@ -307,6 +315,31 @@ bool chunk_reader::read_chunk_raw(uint64_t id, const std::string & tier, uint64_
     return true;
 }
 
+// raw tier: one file holds the whole tensor, so no alignment or chunk math applies
+bool chunk_reader::read_raw(const chunk_io_tensor & t, uint64_t offs, uint64_t len, void * dst) {
+    const std::string path = dir + "/" + t.raw;
+
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) {
+        fprintf(stderr, "chunk_io: open failed %s\n", path.c_str());
+        return false;
+    }
+#ifdef _WIN32
+    const bool seek_ok = _fseeki64(f, (__int64) offs, SEEK_SET) == 0;
+#else
+    const bool seek_ok = fseeko(f, (off_t) offs, SEEK_SET) == 0;
+#endif
+    const bool ok = seek_ok && fread(dst, 1, (size_t) len, f) == (size_t) len;
+    fclose(f);
+    if (!ok) {
+        fprintf(stderr, "chunk_io: raw read failed %s at %" PRIu64 "\n", path.c_str(), offs);
+        return false;
+    }
+
+    stats_bytes += len;
+    return true;
+}
+
 void chunk_reader::ensure_pool() {
     std::lock_guard<std::mutex> lk(job_mu);
     if (!workers.empty() || stopping) {
@@ -347,6 +380,9 @@ void chunk_reader::prefetch(const std::string & name) {
         return;
     }
     const auto & t = tensors[ti];
+    if (!t.raw.empty()) {
+        return; // raw tensors are mapped, not staged
+    }
     const std::string tier = t.tier == 0 ? "hot" : "cold";
 
     ensure_pool();
@@ -524,6 +560,9 @@ bool chunk_reader::read_range(size_t tensor_idx, uint64_t offs, uint64_t len, vo
     const auto & t = tensors[tensor_idx];
     if (len == 0 || offs > t.size || offs + len > t.size) {
         return false;
+    }
+    if (!t.raw.empty()) {
+        return read_raw(t, offs, len, dst);
     }
     if (pipeline) {
         return read_range_async(tensor_idx, offs, len, dst);

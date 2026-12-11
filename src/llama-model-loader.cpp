@@ -610,12 +610,25 @@ llama_model_loader::llama_model_loader(
         files.emplace_back(new llama_file(fpath.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);
 
+        std::map<std::string, uint16_t> raw_idx;
         if (!chunk_dir.empty()) {
             uint64_t cs = 0, ss = 0;
             std::vector<chunk_io_tensor> cts;
             if (!chunk_load_index(chunk_dir, cs, ss, cts)) {
                 throw std::runtime_error(format("%s: failed to load chunk index from %s", __func__, chunk_dir.c_str()));
             }
+
+            // raw tier: one file per tensor, mapped on demand instead of read into RAM
+            for (const auto & ct : cts) {
+                if (ct.raw.empty()) {
+                    continue;
+                }
+                const uint16_t idx = (uint16_t) files.size();
+                files.emplace_back(new llama_file((chunk_dir + "/" + ct.raw).c_str(), "rb", false));
+                raw_idx.emplace(ct.name, idx);
+                lazy.add_raw(ct.name, idx, (size_t) ct.size);
+            }
+
             chunk_rd = std::make_unique<chunk_reader>();
             chunk_rd->set_index(cs, std::move(cts));
             if (!chunk_rd->open(chunk_dir)) {
@@ -623,8 +636,8 @@ llama_model_loader::llama_model_loader(
             }
             chunk_bounds = (size_t) ss;
             use_mmap     = false;
-            LLAMA_LOG_INFO("%s: folder mode: %s (%zu tensors, chunk size %" PRIu64 ")\n",
-                           __func__, chunk_dir.c_str(), chunk_rd->n_tensors(), cs);
+            LLAMA_LOG_INFO("%s: folder mode: %s (%zu tensors, chunk size %" PRIu64 ", %zu raw)\n",
+                           __func__, chunk_dir.c_str(), chunk_rd->n_tensors(), cs, raw_idx.size());
         }
 
         // Save tensors data offset of the main file.
@@ -638,7 +651,12 @@ llama_model_loader::llama_model_loader(
             }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur, chunk_bounds));
+            const auto raw_it = raw_idx.find(tensor_name);
+            if (raw_it != raw_idx.end()) {
+                weights_map.emplace(tensor_name, llama_tensor_weight(cur, raw_it->second, 0));
+            } else {
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.at(0).get(), 0, metadata, cur, chunk_bounds));
+            }
         }
         auto paths = splits;
         uint16_t n_split = 0;
@@ -1230,6 +1248,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    // folder mode: the raw tier file is what this tensor is mapped from
+    if (raw_names.count(name) != 0) {
+        return true;
+    }
+
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
@@ -1632,6 +1655,16 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    // a lazy tensor is mapped from its own file; meta.bin cannot reach the tensor data
+    if (chunk_rd) {
+        const auto unmapped = lazy.without_raw();
+        if (!unmapped.empty()) {
+            throw std::runtime_error(format(
+                    "tensor '%s' is read on demand, but the chunk folder has no raw copy of it "
+                    "(re-split with the raw tier: gguf-chunk split -r auto)", unmapped[0].c_str()));
+        }
+    }
+
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
