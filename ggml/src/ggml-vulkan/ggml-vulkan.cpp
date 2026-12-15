@@ -1520,8 +1520,10 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     }
 
     if (path == FA_COOPMAT1) {
-        bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
-                        (!f32acc && device->coopmat_support_16x16x16_f16acc);
+        // The cm1 shader uses 16x16x16 (M=16). Accept a device that advertises either form;
+        // pipeline creation is the runtime probe, see the fallback in ggml_vk_load_shaders.
+        bool shape_ok = (f32acc && (device->coopmat_support_16x16x16_f32acc || device->coopmat_support_8x16x16_f32acc)) ||
+                        (!f32acc && (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc));
         vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip);
         bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
         if (!shmem_ok && params.flip) {
@@ -2301,6 +2303,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     std::array<uint32_t, 3> l_wg_denoms, m_wg_denoms, s_wg_denoms,
                             l_mmq_wg_denoms, m_mmq_wg_denoms, s_mmq_wg_denoms,
                             l_mmq_wg_denoms_k, m_mmq_wg_denoms_k, s_mmq_wg_denoms_k,
+                            l_mmq_cm1_wg_denoms, m_mmq_cm1_wg_denoms, s_mmq_cm1_wg_denoms,
                             l_mmq_cm1_wg_denoms_k, m_mmq_cm1_wg_denoms_k, s_mmq_cm1_wg_denoms_k,
                             l_mmqid_wg_denoms, m_mmqid_wg_denoms, s_mmqid_wg_denoms;
 
@@ -2396,6 +2399,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         m_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         s_warptile_mmq_cm1_int = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+
+        l_mmq_cm1_wg_denoms = { l_warptile_mmq_cm1_int[1], l_warptile_mmq_cm1_int[2], 1 };
+        m_mmq_cm1_wg_denoms = { m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1 };
+        s_mmq_cm1_wg_denoms = { s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1 };
 
         l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
@@ -2692,6 +2699,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #if defined(VK_KHR_cooperative_matrix)
     if (device->coopmat1_fa_support) {
+        try {
         for (auto &fa : device->pipeline_flash_attn_f32_f16) {
             if (fa.first.path != FA_COOPMAT1) continue;
             const uint32_t Br = fa.first.Br;
@@ -2735,6 +2743,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
                                     get_fa_spec_constants(fa.first), aligned ? Bc : 1, true,
                                     !fa_ds, !fa_ds ? fa_sgs : 0);
+        }
+        } catch (const vk::SystemError& e) {
+            GGML_LOG_WARN("ggml_vulkan: coopmat1 FA pipeline creation failed (%s), falling back to scalar FA\n", e.what());
+            device->coopmat1_fa_support = false;
         }
     }
 #endif
@@ -3193,9 +3205,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
 
         std::vector<vk_tile_config> tc_mmq_cm1_int = {
-            {s_warptile_mmq_cm1_int, s_mmq_wg_denoms, s_align},
-            {m_warptile_mmq_cm1_int, m_mmq_wg_denoms, m_align},
-            {l_warptile_mmq_cm1_int, l_mmq_wg_denoms, l_align},
+            {s_warptile_mmq_cm1_int, s_mmq_cm1_wg_denoms, s_align},
+            {m_warptile_mmq_cm1_int, m_mmq_cm1_wg_denoms, m_align},
+            {l_warptile_mmq_cm1_int, l_mmq_cm1_wg_denoms, l_align},
         };
         std::vector<vk_tile_config> tc_mmq_cm1_int_k = {
             {s_warptile_mmq_cm1_int_k, s_mmq_cm1_wg_denoms_k, s_align},
@@ -4881,13 +4893,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         // cm1 is used only when cm2 is unavailable; capped at 64x128 (due to shared memory size).
-        // Requires 16x16x16 f16-acc since that's the fragment shape hard-coded in the shader.
+        // Requires an advertised 16x16x16 or 8x16x16 f16-acc shape; TM follows the one we have.
         // Subgroup size must be 32 or 64 (to keep WG_SIZE sane) and we need
         // subgroup_size_control to force the driver to actually use it.
         bool conv2d_use_cm1 = false;
 #if defined(VK_KHR_cooperative_matrix)
         conv2d_use_cm1 = !device->coopmat2 &&
-                         device->coopmat_support && device->coopmat_support_16x16x16_f16acc &&
+                         device->coopmat_support &&
+                         (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc) &&
                          device->subgroup_size_control &&
                          (device->subgroup_size == 32 || device->subgroup_size == 64) &&
                          s != CONV_SHAPE_128x128;
@@ -4907,10 +4920,71 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             conv2d_use_cm1 = false;
         }
 
+#if defined(VK_KHR_cooperative_matrix)
+        // The cm1 fragment shape is a spec constant. Probe the driver with one
+        // throwaway pipeline per candidate: creation can fail when the driver rejects
+        // a shape it does not advertise. The verdict is cached on the device, the
+        // walk runs again for every lazy pipeline compile.
+        auto probe_conv_cm1_tm = [&](uint32_t tm) -> bool {
+            vk_pipeline probe = std::make_shared<vk_pipeline_struct>();
+            probe->name               = "conv2d_cm1_probe";
+            probe->push_constant_size = sizeof(vk_op_conv2d_push_constants);
+            probe->parameter_count    = 3;
+            probe->wg_denoms          = { conv2d_BS.K, 1, 1 };
+            probe->align              = 1;
+            // ids 0..6 base, 7..14 stride/pad/dil, 15 aligned, 16 csh, 17 WM, 18 WN, 19 split_k, 20 TM
+            std::vector<uint32_t> probe_spec = {
+                256, conv2d_BS.K, conv2d_BS.CRS, conv2d_BS.NPQ, conv2d_TS_K, use_collectives, conv2d_cm1_shmem_pad,
+                1, 1, 0, 0, 1, 1, 1, 1,
+                0,
+                1, 16, 16, 1, tm,
+            };
+            bool ok = true;
+            compile_lock.unlock();  // create_pipeline_func takes compile_mutex on its own
+            try {
+                ggml_vk_create_pipeline_func(device, probe, conv2d_f32_cm1_len, conv2d_f32_cm1_data, "main", 3,
+                                             { conv2d_BS.K, 1, 1 }, probe_spec, true, true, device->subgroup_size);
+            } catch (const vk::SystemError&) {
+                ok = false;
+            }
+            compile_lock.lock();
+            // null handles destroy fine; the expired weak entry in all_pipelines is skipped at teardown
+            ggml_vk_destroy_pipeline(device->device, probe);
+            return ok;
+        };
+#endif
+
+        uint32_t conv2d_TM = 16;
+        if (conv2d_use_cm1) {
+            if (device->conv2d_cm1_tm < 0) {
+                device->conv2d_cm1_tm = 0;
+                // preferred shape first: declared 8x16x16 wins on B580 (TM16 was
+                // 3.6% slower in the A/B), 16x16x16 stays as a fallback
+                for (uint32_t tm : { 8u, 16u }) {
+#if defined(VK_KHR_cooperative_matrix)
+                    if (probe_conv_cm1_tm(tm)) {
+                        device->conv2d_cm1_tm = (int32_t)tm;
+                        break;
+                    }
+#endif
+                }
+                if (device->conv2d_cm1_tm == 0) {
+                    GGML_LOG_WARN("ggml_vulkan: conv2d cm1 probe rejected all fragment shapes, using scalar conv\n");
+                } else {
+                    GGML_LOG_INFO("ggml_vulkan: conv2d cm1 probe accepted fragment TM=%d\n", device->conv2d_cm1_tm);
+                }
+            }
+            if (device->conv2d_cm1_tm > 0) {
+                conv2d_TM = (uint32_t)device->conv2d_cm1_tm;
+            } else {
+                conv2d_use_cm1 = false;
+            }
+        }
+
         uint32_t conv2d_WM = 16, conv2d_WN = 16;  // cm1 subgroup tile, ignored otherwise
         if (conv2d_use_cm1) {
             conv2d_SHMEM_PAD = conv2d_cm1_shmem_pad;
-            // 16x16x16 fragments; pick WM/WN to keep WG_SIZE at 256
+            // fragment tiles; pick WM/WN to keep WG_SIZE at 256
             // (i.e. 8 subgroups for sg=32, 4 subgroups for sg=64).
             const bool sg64 = (device->subgroup_size == 64);
             switch (s) {
@@ -4968,6 +5042,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
             spec_constants_cpy.push_back(state.split_k); \
+            spec_constants_cpy.push_back(conv2d_TM); \
             ggml_vk_create_pipeline( \
                 device, c.second, #name #type_suffix, \
                 name##type_suffix##shader_suffix##_len, name##type_suffix##shader_suffix##_data, "main", 3, \
@@ -5016,6 +5091,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
             spec_constants_cpy.push_back(state.split_k); \
+            spec_constants_cpy.push_back(conv2d_TM); \
             ggml_vk_create_pipeline( \
                 device, c.second, "conv3d" #type_suffix, \
                 conv3d##type_suffix##shader_suffix##_len, conv3d##type_suffix##shader_suffix##_data, "main", 3, \
@@ -5988,6 +6064,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                         if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
                             device->coopmat_support_16x16x16_f32acc = true;
                         }
+                        if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                            device->coopmat_support_8x16x16_f32acc = true;
+                        }
                     } else if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat16 &&
                                (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat16) {
                         // coopmat sizes not set yet
@@ -6002,6 +6081,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                         }
                         if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
                             device->coopmat_support_16x16x16_f16acc = true;
+                        }
+                        if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                            device->coopmat_support_8x16x16_f16acc = true;
                         }
                         if (prop.MSize == 16 && prop.NSize == 8 && prop.KSize == 16) {
                             device->coopmat_support_16x8x16_f16acc = true;
@@ -6051,6 +6133,17 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->coopmat_bf16_acc_support = true;
                 }
 #endif
+            }
+
+            // debug override: test driver behavior with an unadvertised shape
+            if (const char * e = getenv("GGML_VULKAN_FORCE_CM_SHAPE")) {
+                uint32_t fm = 0, fn = 0, fk = 0;
+                if (sscanf(e, "%ux%ux%u", &fm, &fn, &fk) == 3 && fm > 0 && fn > 0 && fk > 0) {
+                    device->coopmat_m = fm;
+                    device->coopmat_n = fn;
+                    device->coopmat_k = fk;
+                    GGML_LOG_INFO("ggml_vulkan: GGML_VULKAN_FORCE_CM_SHAPE=%s overrides coopmat shape\n", e);
+                }
             }
 
             if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
@@ -10953,7 +11046,8 @@ static vk_conv_shapes ggml_vk_conv_base_shape(ggml_backend_vk_context * ctx, uin
     // 128x128 isn't used with cm1 due to shared memory size; fall through to a smaller tile.
     bool allow_128x128 = true;
 #if defined(VK_KHR_cooperative_matrix)
-    if (!ctx->device->coopmat2 && ctx->device->coopmat_support && ctx->device->coopmat_support_16x16x16_f16acc) {
+    if (!ctx->device->coopmat2 && ctx->device->coopmat_support &&
+        (ctx->device->coopmat_support_16x16x16_f16acc || ctx->device->coopmat_support_8x16x16_f16acc)) {
         allow_128x128 = false;
     }
 #endif
@@ -18098,6 +18192,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
+                match_pattern(unary_mul_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
                 match_pattern(hc_post_sigmoid_gate_pattern, j)) {
                 continue;

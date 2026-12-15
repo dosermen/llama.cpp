@@ -277,9 +277,9 @@ struct vk_pipeline_struct {
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
-    // How the pipeline was created, so that a variant with generated code can be created the same
-    // way (ggml-vulkan-codegen). Set when the pipeline is compiled.
-    const void * spv_data {};
+    // The creation settings, so that codegen can create variants of the pipeline the same way.
+    const char * shader_data {};
+    size_t shader_size {};
     std::string entrypoint;
     std::vector<uint32_t> specialization_constants;
     bool disable_robustness {};
@@ -625,6 +625,8 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+
+static constexpr std::initializer_list<ggml_op> unary_mul_pattern { GGML_OP_UNARY, GGML_OP_MUL };
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
