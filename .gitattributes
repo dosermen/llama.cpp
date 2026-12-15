@@ -12,3 +12,4 @@ scripts/build-profile.ps1 -text
 
 vendor/wuffs/wuffs-v0.4.c linguist-generated=true -diff
 vendor/miniaudio/miniaudio.h linguist-generated=true
+tests/pre-tokenizer/** linguist-generated=true

@@ -1,5 +1,4 @@
-# Embeds the shader sources (*.comp, *.glsl) in a C++ file, so ggml-vulkan-codegen can recompile
-# shader variants at runtime with generated code spliced in.
+# Embeds the shader sources (*.comp, *.glsl) in a C++ file, so Shaderc can compile shader variants at runtime.
 #
 # Usage: cmake -DINPUT_DIR=<vulkan-shaders dir> -DOUTPUT=<cpp file> -P embed-shader-sources.cmake
 
