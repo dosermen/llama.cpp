@@ -125,6 +125,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    bool set_embeddings_layer_inp_attn(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -215,6 +216,11 @@ struct llama_context {
     llama_memory_breakdown memory_breakdown() const;
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+
+    size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    // whether this context allows sched_shared_parent, as the parent or as the child
+    bool sched_shareable() const;
 
     //
     // training
