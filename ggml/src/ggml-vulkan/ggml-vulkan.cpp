@@ -1659,7 +1659,8 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         sg_per_gw = sg_sz == 8 ? 32 : 16;
         uint32_t wg_sz = sg_per_gw * sg_sz;
         uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
-        uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
+        // hsk=256 with 32 rows needs 42240 B of shmem, which takes the slow driver path above 32768 B
+        uint32_t p_per_iter = intel_gpu ? (hsk >= 256 ? 16 : 32) : 16;
         uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
         uint32_t q_in_shmem = hsk - q_in_reg;
         uint32_t wg_row = 256u / output_div;
@@ -1672,31 +1673,37 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
 
         uint32_t mask_row = wg_row / gqa_fold;
         uint32_t k_col = (hsk % 64 == 0 && hsk <= 512 && wg_sz <= 256) ? 8 : 4;
-        uint32_t k_loops = CEIL_DIV(hsk * p_per_iter, k_col * wg_sz);
+        auto prefill_shmem_sz = [&](uint32_t p_iter) -> size_t {
+            uint32_t k_loops = CEIL_DIV(hsk * p_iter, k_col * wg_sz);
+            bool k_in_shmem = hsk <= 576u;
+            bool v_in_shmem = hsk <= 128u && hsv <= 128u;
+            bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
+            bool mask_in_shmem = mask_row <= 64;
+            size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
+            size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
+            size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_iter * sizeof(ggml_fp16_t)) : 0;
+            size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
+            size_t shmem_v_sz = v_in_shmem ? (hsv * p_iter * sizeof(ggml_fp16_t)) : 0;
+            size_t shmem_p_sz = wg_row * p_iter * sizeof(float);
+            size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
+            size_t shmem_pv_sz = intel_gpu ? 0 : (sg_per_gw * tm * tn * sizeof(float));
 
-        bool k_in_shmem = hsk <= 576u;
-        bool v_in_shmem = hsk <= 128u && hsv <= 128u;
-        bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
-        bool mask_in_shmem = mask_row <= 64;
-        size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
-        size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
-        size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_per_iter * sizeof(ggml_fp16_t)) : 0;
-        size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
-        size_t shmem_v_sz = v_in_shmem ? (hsv * p_per_iter * sizeof(ggml_fp16_t)) : 0;
-        size_t shmem_p_sz = wg_row * p_per_iter * sizeof(float);
-        size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
-        size_t shmem_pv_sz = intel_gpu ? 0 : (sg_per_gw * tm * tn * sizeof(float));
+            // Reuse section sits at tail of shmem, reused with k + mask/kv oob staging/pv staging
+            size_t shmem_reuse_sz = shmem_k_sz + shmem_mask_sz;
+            // When v is not in shmem, its staging reuses the k + mask region; size the reuse section to the larger of the two
+            shmem_reuse_sz = v_in_shmem ? shmem_reuse_sz : std::max(shmem_reuse_sz, shmem_oob_staging_sz);
+            shmem_reuse_sz = std::max(shmem_pv_sz, shmem_reuse_sz);
 
-        // Reuse section sits at tail of shmem, reused with k + mask/kv oob staging/pv staging
-        size_t shmem_reuse_sz = shmem_k_sz + shmem_mask_sz;
-        // When v is not in shmem, its staging reuses the k + mask region; size the reuse section to the larger of the two
-        shmem_reuse_sz = v_in_shmem ? shmem_reuse_sz : std::max(shmem_reuse_sz, shmem_oob_staging_sz);
-        shmem_reuse_sz = std::max(shmem_pv_sz, shmem_reuse_sz);
-
-        // Q shmem size check for prologue staging is safe to bypass:
-        // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
-        // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
-        shmem_sz = shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
+            // Q shmem size check for prologue staging is safe to bypass:
+            // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
+            // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
+            return shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
+        };
+        // Xe2 drops to a slow path above 32768 B of workgroup shared memory
+        while (intel_gpu && p_per_iter > 16 && prefill_shmem_sz(p_per_iter) > 32768) {
+            p_per_iter -= 16;
+        }
+        shmem_sz = prefill_shmem_sz(p_per_iter);
 
         uint32_t sg_col = hsv / tm;
         uint32_t pipeline_flag = 0;
@@ -4055,13 +4062,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #if defined(VK_KHR_cooperative_matrix)
     if (device->xe_fa_support) {
-        uint32_t shmem_sz = (uint32_t)device->properties.limits.maxComputeSharedMemorySize;
         vk_xe_fa_tuning_params xe_fa_params {};
 
         for (auto& it : device->pipeline_xe_fa_decode_dual_phases) {
             auto pipeline_state = it.first;
             auto& pipelines = it.second;
             xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, false);
+            const uint32_t shmem_sz = (uint32_t)xe_fa_params.shmem_sz;
             std::vector<uint32_t> sc_ph1 = { xe_fa_params.workgroup_size[0], pipeline_state.qk_ratio, pipeline_state.HSK,
                                              xe_fa_params.subgroup_size[0], xe_fa_params.decode_params.p_chunk_ph1,
                                              xe_fa_params.decode_params.out_per_wg_ph1, xe_fa_params.decode_params.p_chunk_ph1 / xe_fa_params.tm,
@@ -4070,20 +4077,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                              xe_fa_params.decode_params.out_row_per_wg_ph2, xe_fa_params.subgroup_size[1], xe_fa_params.decode_params.split_p_per_iter_ph2,
                                              xe_fa_params.decode_params.p_chunk_ph1, xe_fa_params.decode_params.out_col_per_wg_ph2,
                                              xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.decode_params.pipeline_flag_ph2 };
+            static const ggml_type kv_types[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
+            const size_t ik = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.k_type) - std::begin(kv_types);
+            const size_t iv = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.v_type) - std::begin(kv_types);
+            GGML_ASSERT(ik < std::size(kv_types) && iv < std::size(kv_types));
             if (pipeline_state.kv_rows) {
-                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1_rows", fa_decode_ph1_cm1_rows_len, fa_decode_ph1_cm1_rows_data, "main", 8, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
-                ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2_rows", fa_decode_ph2_cm1_rows_len, fa_decode_ph2_cm1_rows_data, "main", 6, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
+                static const char * ph1_names[] = { "xe_fa_decode_ph1_rows", "xe_fa_decode_ph1_rows_q8_0", "xe_fa_decode_ph1_rows_q4_0" };
+                static const size_t ph1_lens[]  = { fa_decode_ph1_cm1_rows_len, fa_decode_ph1_q8_0_cm1_rows_len, fa_decode_ph1_q4_0_cm1_rows_len };
+                static const char * ph1_datas[] = { fa_decode_ph1_cm1_rows_data, fa_decode_ph1_q8_0_cm1_rows_data, fa_decode_ph1_q4_0_cm1_rows_data };
+                static const char * ph2_names[] = { "xe_fa_decode_ph2_rows", "xe_fa_decode_ph2_rows_q8_0", "xe_fa_decode_ph2_rows_q4_0" };
+                static const size_t ph2_lens[]  = { fa_decode_ph2_cm1_rows_len, fa_decode_ph2_q8_0_cm1_rows_len, fa_decode_ph2_q4_0_cm1_rows_len };
+                static const char * ph2_datas[] = { fa_decode_ph2_cm1_rows_data, fa_decode_ph2_q8_0_cm1_rows_data, fa_decode_ph2_q4_0_cm1_rows_data };
+                ggml_vk_create_pipeline(device, pipelines.first, ph1_names[ik], ph1_lens[ik], ph1_datas[ik], "main", 8, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
+                ggml_vk_create_pipeline(device, pipelines.second, ph2_names[iv], ph2_lens[iv], ph2_datas[iv], "main", 6, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
             } else {
-                static const ggml_type kv_types[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
                 static const char * ph1_names[] = { "xe_fa_decode_ph1", "xe_fa_decode_ph1_q8_0", "xe_fa_decode_ph1_q4_0" };
                 static const size_t ph1_lens[]  = { fa_decode_ph1_cm1_len, fa_decode_ph1_q8_0_cm1_len, fa_decode_ph1_q4_0_cm1_len };
                 static const char * ph1_datas[] = { fa_decode_ph1_cm1_data, fa_decode_ph1_q8_0_cm1_data, fa_decode_ph1_q4_0_cm1_data };
                 static const char * ph2_names[] = { "xe_fa_decode_ph2", "xe_fa_decode_ph2_q8_0", "xe_fa_decode_ph2_q4_0" };
                 static const size_t ph2_lens[]  = { fa_decode_ph2_cm1_len, fa_decode_ph2_q8_0_cm1_len, fa_decode_ph2_q4_0_cm1_len };
                 static const char * ph2_datas[] = { fa_decode_ph2_cm1_data, fa_decode_ph2_q8_0_cm1_data, fa_decode_ph2_q4_0_cm1_data };
-                const size_t ik = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.k_type) - std::begin(kv_types);
-                const size_t iv = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.v_type) - std::begin(kv_types);
-                GGML_ASSERT(ik < std::size(kv_types) && iv < std::size(kv_types));
                 ggml_vk_create_pipeline(device, pipelines.first, ph1_names[ik], ph1_lens[ik], ph1_datas[ik], "main", 7, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
                 ggml_vk_create_pipeline(device, pipelines.second, ph2_names[iv], ph2_lens[iv], ph2_datas[iv], "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
             }
@@ -4093,6 +4106,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             auto pipeline_state = it.first;
             auto& pipelines = it.second;
             xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, true);
+            const uint32_t shmem_sz = (uint32_t)xe_fa_params.shmem_sz;
 
             std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
                                          pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
@@ -10390,9 +10404,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
     const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
     auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
+    const bool xe_fa_kv_f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    // quantized K/V runs the decode kernel for rows too (rows+q4_0/q8_0, or the f16 scratch)
     const bool xe_fa_kv_ok = xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
-                             ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
-                              (xe_fa_decode && !kv_rows && vk_dev->architecture == INTEL_XE2));
+                             (xe_fa_kv_f16 || (xe_fa_decode && vk_dev->architecture == INTEL_XE2));
     auto tensor_aligned_for_xe_fa = [&](const ggml_tensor * t) {
         if (t->type == GGML_TYPE_F16) {
             return tensor_aligned_with(t, 16u);
@@ -10405,7 +10420,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
     // the xe prefill kernel reads row lists compacted into a dense scratch
-    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
+    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && xe_fa_kv_f16 && !xe_fa_decode;
     // compact row lists in a pre-pass instead of gathering in the FA shader
     const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
@@ -10653,7 +10668,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // quantized K/V prefill reads the f16 copy written by the dequant pass
     const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
-    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    const bool xe_fa_prefill_ok = xe_fa_dequant_prefill || (xe_fa_candidate && xe_fa_kv_f16);
+    bool xe_fa_opt = (xe_fa_decode ? xe_fa_candidate : xe_fa_prefill_ok) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
@@ -10661,6 +10677,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     size_t size_p = 0;
     size_t size_group_max = 0;
     size_t size_decode_temp = 0;
+    size_t xe_fa_temp_base = 0;
     vk_xe_fa_tuning_params xe_fa_params {};
 
     {
@@ -10687,7 +10704,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     xe_fa_opt = false;
                 }
             } else {
-                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins, use_kv_rows, k->type, v->type };
+                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins, use_kv_rows, k_type_eff, v_type_eff };
                 decode_state.unaligned_seq_len = KV % 256 != 0;
                 xe_fa_params = get_xe_fa_tuning_params(vk_dev, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
@@ -10697,7 +10714,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 size_q_staging = neq0 * neq1 * (neq2 * neq3 + q_head_padding) * sizeof(ggml_fp16_t);
                 size_p = neq1 * neq2 * p_dim * neq3 * sizeof(ggml_fp16_t);
                 size_group_max = neq1 * neq2 * max_dim * neq3 * sizeof(float);
-                size_decode_temp = size_q_staging + size_p + size_group_max;
+                xe_fa_temp_base = use_dequant_kv ? ROUNDUP_POW2(dequant_kv_sz, vk_dev->properties.limits.minStorageBufferOffsetAlignment) : 0;
+                size_decode_temp = xe_fa_temp_base + size_q_staging + size_p + size_group_max;
                 uint32_t ph1_wg1 = CEIL_DIV(KV, xe_fa_params.decode_params.p_chunk_ph1);
                 if (xe_fa_params.shmem_sz <= vk_dev->properties.limits.maxComputeSharedMemorySize &&
                     ph1_wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
@@ -11000,7 +11018,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
         if (xe_fa_use_2phases) {
             auto to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, q, nullptr, GGML_TYPE_F16);
-            size_t temp_buf_offset = 0;
+            size_t temp_buf_offset = xe_fa_temp_base;
             vk_subbuffer q_temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x, temp_buf_offset);
             temp_buf_offset += size_q_staging;
             vk_subbuffer p_temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x, temp_buf_offset);
