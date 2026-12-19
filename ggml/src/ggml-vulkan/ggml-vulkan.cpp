@@ -1659,8 +1659,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         sg_per_gw = sg_sz == 8 ? 32 : 16;
         uint32_t wg_sz = sg_per_gw * sg_sz;
         uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
-        // hsk=256 with 32 rows needs 42240 B of shmem, which takes the slow driver path above 32768 B
-        uint32_t p_per_iter = intel_gpu ? (hsk >= 256 ? 16 : 32) : 16;
+        uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
         uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
         uint32_t q_in_shmem = hsk - q_in_reg;
         uint32_t wg_row = 256u / output_div;
@@ -1673,37 +1672,31 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
 
         uint32_t mask_row = wg_row / gqa_fold;
         uint32_t k_col = (hsk % 64 == 0 && hsk <= 512 && wg_sz <= 256) ? 8 : 4;
-        auto prefill_shmem_sz = [&](uint32_t p_iter) -> size_t {
-            uint32_t k_loops = CEIL_DIV(hsk * p_iter, k_col * wg_sz);
-            bool k_in_shmem = hsk <= 576u;
-            bool v_in_shmem = hsk <= 128u && hsv <= 128u;
-            bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
-            bool mask_in_shmem = mask_row <= 64;
-            size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
-            size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
-            size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_iter * sizeof(ggml_fp16_t)) : 0;
-            size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
-            size_t shmem_v_sz = v_in_shmem ? (hsv * p_iter * sizeof(ggml_fp16_t)) : 0;
-            size_t shmem_p_sz = wg_row * p_iter * sizeof(float);
-            size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
-            size_t shmem_pv_sz = intel_gpu ? 0 : (sg_per_gw * tm * tn * sizeof(float));
+        uint32_t k_loops = CEIL_DIV(hsk * p_per_iter, k_col * wg_sz);
 
-            // Reuse section sits at tail of shmem, reused with k + mask/kv oob staging/pv staging
-            size_t shmem_reuse_sz = shmem_k_sz + shmem_mask_sz;
-            // When v is not in shmem, its staging reuses the k + mask region; size the reuse section to the larger of the two
-            shmem_reuse_sz = v_in_shmem ? shmem_reuse_sz : std::max(shmem_reuse_sz, shmem_oob_staging_sz);
-            shmem_reuse_sz = std::max(shmem_pv_sz, shmem_reuse_sz);
+        bool k_in_shmem = hsk <= 576u;
+        bool v_in_shmem = hsk <= 128u && hsv <= 128u;
+        bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
+        bool mask_in_shmem = mask_row <= 64;
+        size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
+        size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
+        size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_per_iter * sizeof(ggml_fp16_t)) : 0;
+        size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
+        size_t shmem_v_sz = v_in_shmem ? (hsv * p_per_iter * sizeof(ggml_fp16_t)) : 0;
+        size_t shmem_p_sz = wg_row * p_per_iter * sizeof(float);
+        size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
+        size_t shmem_pv_sz = intel_gpu ? 0 : (sg_per_gw * tm * tn * sizeof(float));
 
-            // Q shmem size check for prologue staging is safe to bypass:
-            // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
-            // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
-            return shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
-        };
-        // Xe2 drops to a slow path above 32768 B of workgroup shared memory
-        while (intel_gpu && p_per_iter > 16 && prefill_shmem_sz(p_per_iter) > 32768) {
-            p_per_iter -= 16;
-        }
-        shmem_sz = prefill_shmem_sz(p_per_iter);
+        // Reuse section sits at tail of shmem, reused with k + mask/kv oob staging/pv staging
+        size_t shmem_reuse_sz = shmem_k_sz + shmem_mask_sz;
+        // When v is not in shmem, its staging reuses the k + mask region; size the reuse section to the larger of the two
+        shmem_reuse_sz = v_in_shmem ? shmem_reuse_sz : std::max(shmem_reuse_sz, shmem_oob_staging_sz);
+        shmem_reuse_sz = std::max(shmem_pv_sz, shmem_reuse_sz);
+
+        // Q shmem size check for prologue staging is safe to bypass:
+        // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
+        // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
+        shmem_sz = shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
 
         uint32_t sg_col = hsv / tm;
         uint32_t pipeline_flag = 0;
@@ -4062,13 +4055,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #if defined(VK_KHR_cooperative_matrix)
     if (device->xe_fa_support) {
+        uint32_t shmem_sz = (uint32_t)device->properties.limits.maxComputeSharedMemorySize;
         vk_xe_fa_tuning_params xe_fa_params {};
 
         for (auto& it : device->pipeline_xe_fa_decode_dual_phases) {
             auto pipeline_state = it.first;
             auto& pipelines = it.second;
             xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, false);
-            const uint32_t shmem_sz = (uint32_t)xe_fa_params.shmem_sz;
             std::vector<uint32_t> sc_ph1 = { xe_fa_params.workgroup_size[0], pipeline_state.qk_ratio, pipeline_state.HSK,
                                              xe_fa_params.subgroup_size[0], xe_fa_params.decode_params.p_chunk_ph1,
                                              xe_fa_params.decode_params.out_per_wg_ph1, xe_fa_params.decode_params.p_chunk_ph1 / xe_fa_params.tm,
@@ -4106,7 +4099,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             auto pipeline_state = it.first;
             auto& pipelines = it.second;
             xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, true);
-            const uint32_t shmem_sz = (uint32_t)xe_fa_params.shmem_sz;
 
             std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
                                          pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
