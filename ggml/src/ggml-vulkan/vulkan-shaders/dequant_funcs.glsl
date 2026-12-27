@@ -552,6 +552,59 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_PRQ2) || defined(DATA_A_PRQ2_G32) || defined(DATA_A_PRQ2_G16) || defined(DATA_A_PRQ1) || defined(DATA_A_PRQ3) || defined(DATA_A_PRQ3_G16)
+// PRQ: the 16-bit or 12-bit seeds of a block expand through the LCG into the E2M1 codes,
+// the scale is a signed E4M3 byte. iqs is even for dequantize and a multiple of 4 for dequantize4.
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint l = iqs >> 3;
+    const uint j = iqs & 7u;
+#if defined(DATA_A_PRQ2) || defined(DATA_A_PRQ2_G32) || defined(DATA_A_PRQ2_G16)
+    const uint s = uint(data_a[a_offset + ib].qs[2*l]) | (uint(data_a[a_offset + ib].qs[2*l + 1u]) << 8);
+    const uint w = 1664525u * s + 1013904223u;
+#elif defined(DATA_A_PRQ1)
+    const uint s = uint(data_a[a_offset + ib].qs[l & ~1u]) | (uint(data_a[a_offset + ib].qs[(l & ~1u) + 1u]) << 8);
+    const uint w = ((l & 1u) != 0u ? 1103515245u : 1664525u) * s + ((l & 1u) != 0u ? 12345u : 1013904223u);
+#else
+    const uint s = uint(data_a[a_offset + ib].qs[3*l]) | (uint(data_a[a_offset + ib].qs[3*l + 1u]) << 8) | (uint(data_a[a_offset + ib].qs[3*l + 2u]) << 16);
+    const uint w = ((1664525u * (s & 0xFFFu) + 1013904223u) & 0xFFFFu) | ((1664525u * (s >> 12) + 1013904223u) << 16);
+#endif
+#if defined(DATA_A_PRQ2) || defined(DATA_A_PRQ1) || defined(DATA_A_PRQ3)
+    const float dl = 0.5 * e4m3_to_fp32(data_a[a_offset + ib].d);
+#elif defined(DATA_A_PRQ2_G32)
+    const float dl = 0.5 * e4m3_to_fp32(data_a[a_offset + ib].d[l / 4u]);
+#else
+    const float dl = 0.5 * e4m3_to_fp32(data_a[a_offset + ib].d[l / 2u]);
+#endif
+    return vec2(float(kvalues_mxfp4[(w >> (4u * j)) & 0xFu]),
+                float(kvalues_mxfp4[(w >> (4u * (j + 1u))) & 0xFu])) * dl;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint l = iqs >> 3;
+    const uint j = iqs & 7u;
+#if defined(DATA_A_PRQ2) || defined(DATA_A_PRQ2_G32) || defined(DATA_A_PRQ2_G16)
+    const uint s = uint(data_a[a_offset + ib].qs[2*l]) | (uint(data_a[a_offset + ib].qs[2*l + 1u]) << 8);
+    const uint w = 1664525u * s + 1013904223u;
+#elif defined(DATA_A_PRQ1)
+    const uint s = uint(data_a[a_offset + ib].qs[l & ~1u]) | (uint(data_a[a_offset + ib].qs[(l & ~1u) + 1u]) << 8);
+    const uint w = ((l & 1u) != 0u ? 1103515245u : 1664525u) * s + ((l & 1u) != 0u ? 12345u : 1013904223u);
+#else
+    const uint s = uint(data_a[a_offset + ib].qs[3*l]) | (uint(data_a[a_offset + ib].qs[3*l + 1u]) << 8) | (uint(data_a[a_offset + ib].qs[3*l + 2u]) << 16);
+    const uint w = ((1664525u * (s & 0xFFFu) + 1013904223u) & 0xFFFFu) | ((1664525u * (s >> 12) + 1013904223u) << 16);
+#endif
+#if defined(DATA_A_PRQ2) || defined(DATA_A_PRQ1) || defined(DATA_A_PRQ3)
+    const float dl = 0.5 * e4m3_to_fp32(data_a[a_offset + ib].d);
+#elif defined(DATA_A_PRQ2_G32)
+    const float dl = 0.5 * e4m3_to_fp32(data_a[a_offset + ib].d[l / 4u]);
+#else
+    const float dl = 0.5 * e4m3_to_fp32(data_a[a_offset + ib].d[l / 2u]);
+#endif
+    return vec4(float(kvalues_mxfp4[(w >> (4u * j)) & 0xFu]),
+                float(kvalues_mxfp4[(w >> (4u * (j + 1u))) & 0xFu]),
+                float(kvalues_mxfp4[(w >> (4u * (j + 2u))) & 0xFu]),
+                float(kvalues_mxfp4[(w >> (4u * (j + 3u))) & 0xFu])) * dl;
+}
+#endif
+
 #if defined(DATA_A_F8_E4M3)
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return FLOAT_TYPE(e4m3_to_fp32(data_a[a_offset + ib + iqs]));
@@ -613,6 +666,13 @@ vec2 get_dm(uint ib, uint a_offset) {
 
 #if defined(DATA_A_NVFP4)
 vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0, 0.0);
+}
+#endif
+
+#if defined(DATA_A_PRQ2) || defined(DATA_A_PRQ2_G32) || defined(DATA_A_PRQ2_G16) || defined(DATA_A_PRQ1) || defined(DATA_A_PRQ3) || defined(DATA_A_PRQ3_G16)
+vec2 get_dm(uint ib, uint a_offset) {
+    // The scale is applied in dequantize and dequantize4.
     return vec2(1.0, 0.0);
 }
 #endif

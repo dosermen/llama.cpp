@@ -971,6 +971,98 @@ struct block_nvfp4_packed32
 #define A_TYPE_PACKED32 block_nvfp4_packed32
 #endif
 
+// PRQ: signed E4M3 scales followed by the seeds of the LCG that expands them to E2M1 codes
+
+#define QUANT_K_PRQ2 128
+#define QUANT_R_PRQ2 1
+
+struct block_prq2
+{
+    uint8_t d;
+    uint8_t qs[QUANT_K_PRQ2/4];
+};
+
+#define QUANT_K_PRQ2_G32 128
+#define QUANT_R_PRQ2_G32 1
+
+struct block_prq2_g32
+{
+    uint8_t d[QUANT_K_PRQ2_G32/32];
+    uint8_t qs[QUANT_K_PRQ2_G32/4];
+};
+
+#define QUANT_K_PRQ2_G16 128
+#define QUANT_R_PRQ2_G16 1
+
+struct block_prq2_g16
+{
+    uint8_t d[QUANT_K_PRQ2_G16/16];
+    uint8_t qs[QUANT_K_PRQ2_G16/4];
+};
+
+#define QUANT_K_PRQ1 128
+#define QUANT_R_PRQ1 1
+
+struct block_prq1
+{
+    uint8_t d;
+    uint8_t qs[QUANT_K_PRQ1/8];
+};
+
+#define QUANT_K_PRQ3 128
+#define QUANT_R_PRQ3 1
+
+struct block_prq3
+{
+    uint8_t d;
+    uint8_t qs[3*QUANT_K_PRQ3/8];
+};
+
+#define QUANT_K_PRQ3_G16 128
+#define QUANT_R_PRQ3_G16 1
+
+struct block_prq3_g16
+{
+    uint8_t d[QUANT_K_PRQ3_G16/16];
+    uint8_t qs[3*QUANT_K_PRQ3_G16/8];
+};
+
+#if defined(DATA_A_PRQ2)
+#define QUANT_K QUANT_K_PRQ2
+#define QUANT_R QUANT_R_PRQ2
+#define A_TYPE block_prq2
+#endif
+
+#if defined(DATA_A_PRQ2_G32)
+#define QUANT_K QUANT_K_PRQ2_G32
+#define QUANT_R QUANT_R_PRQ2_G32
+#define A_TYPE block_prq2_g32
+#endif
+
+#if defined(DATA_A_PRQ2_G16)
+#define QUANT_K QUANT_K_PRQ2_G16
+#define QUANT_R QUANT_R_PRQ2_G16
+#define A_TYPE block_prq2_g16
+#endif
+
+#if defined(DATA_A_PRQ1)
+#define QUANT_K QUANT_K_PRQ1
+#define QUANT_R QUANT_R_PRQ1
+#define A_TYPE block_prq1
+#endif
+
+#if defined(DATA_A_PRQ3)
+#define QUANT_K QUANT_K_PRQ3
+#define QUANT_R QUANT_R_PRQ3
+#define A_TYPE block_prq3
+#endif
+
+#if defined(DATA_A_PRQ3_G16)
+#define QUANT_K QUANT_K_PRQ3_G16
+#define QUANT_R QUANT_R_PRQ3_G16
+#define A_TYPE block_prq3_g16
+#endif
+
 #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS)
 const int8_t kvalues_iq4nl_const[16] = {
     int8_t(-127), int8_t(-104), int8_t(-83), int8_t(-65), int8_t(-49), int8_t(-35), int8_t(-22), int8_t(-10),
@@ -1011,7 +1103,7 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
 #endif
 #endif
 
-#if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
+#if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4) || defined(DATA_A_PRQ2) || defined(DATA_A_PRQ2_G32) || defined(DATA_A_PRQ2_G16) || defined(DATA_A_PRQ1) || defined(DATA_A_PRQ3) || defined(DATA_A_PRQ3_G16)
 #if !defined(USE_OCP_FP4)
 const int8_t kvalues_mxfp4_const[16] = {
     int8_t(0), int8_t(1), int8_t(2), int8_t(3), int8_t(4), int8_t(6), int8_t(8), int8_t(12),
@@ -1040,7 +1132,7 @@ float ue4m3_to_fp32_build(uint u) {
 }
 #endif
 
-#if (defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)) && !defined(USE_OCP_FP4)
+#if (defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4) || defined(DATA_A_PRQ2) || defined(DATA_A_PRQ2_G32) || defined(DATA_A_PRQ2_G16) || defined(DATA_A_PRQ1) || defined(DATA_A_PRQ3) || defined(DATA_A_PRQ3_G16)) && !defined(USE_OCP_FP4)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {

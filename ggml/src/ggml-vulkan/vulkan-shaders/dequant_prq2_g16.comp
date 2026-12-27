@@ -1,0 +1,29 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_prq2_g16 data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint ib = gl_WorkGroupID.x * 16 + lid / 16;
+
+    init_iq_shmem(gl_WorkGroupSize);
+
+    if (ib >= p.nel / QUANT_K_PRQ2_G16) {
+        return;
+    }
+
+    const uint l = lid % 16;
+    const uint s = uint(data_a[ib].qs[2*l]) | (uint(data_a[ib].qs[2*l + 1]) << 8);
+    const uint w = 1664525u * s + 1013904223u;
+    const float dl = 0.5 * e4m3_to_fp32(data_a[ib].d[l / 2]);
+    const uint b_idx = ib * QUANT_K_PRQ2_G16 + 8 * l;
+
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        data_b[b_idx + j] = D_TYPE(dl * float(kvalues_mxfp4[(w >> (4u * j)) & 0xFu]));
+    }
+}
