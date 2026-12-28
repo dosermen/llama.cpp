@@ -452,13 +452,176 @@ void ggml_vec_dot_prq1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 1, 1);
 }
 
+#if defined(__AVX2__)
+static inline __m256i ggml_prq3_maddubs_s8(const __m256i x, const __m256i y) {
+    const __m256i ax = _mm256_sign_epi8(x, x);
+    const __m256i sy = _mm256_sign_epi8(y, x);
+    return _mm256_maddubs_epi16(ax, sy);
+}
+
+// PRQ3 block of 128 weights = 4 q8_0 blocks
+static void ggml_vec_dot_prq3_q8_0_avx2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
+    assert(n % QK_PRQ == 0);
+    static_assert(QK_PRQ == 4*QK8_0, "QK_PRQ must be 4 q8_0 blocks");
+
+    const block_prq3 * GGML_RESTRICT x = (const block_prq3 *) vx;
+    const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy;
+    const int nb = n / QK_PRQ;
+
+    // 4 words of 3 bytes -> 4 dwords [b0, b1, b2, 0] per 128-bit lane
+    const __m128i shuf_lane0 = _mm_setr_epi8(0, 1, 2, (char) 0x80, 3, 4, 5, (char) 0x80, 6, 7, 8, (char) 0x80, 9, 10, 11, (char) 0x80);
+    const __m128i shuf_lane1 = _mm_setr_epi8(4, 5, 6, (char) 0x80, 7, 8, 9, (char) 0x80, 10, 11, 12, (char) 0x80, 13, 14, 15, (char) 0x80);
+    const __m256i lut  = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m256i m12  = _mm256_set1_epi32(0xFFF);
+    const __m256i m16  = _mm256_set1_epi32(0xFFFF);
+    const __m256i m4b  = _mm256_set1_epi8(0x0F);
+    const __m256i lcg_a = _mm256_set1_epi32((int) PRQ_LCG_A);
+    const __m256i lcg_c = _mm256_set1_epi32((int) PRQ_LCG_C);
+    const __m256i ones  = _mm256_set1_epi16(1);
+
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * GGML_RESTRICT qs = x[ib].qs;
+        __m256 sacc = _mm256_setzero_ps();
+
+        for (int h = 0; h < 2; ++h) {
+            const __m128i lo = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (qs + 24*h)), shuf_lane0);
+            const __m128i hi = h == 0
+                ? _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (qs + 12)), shuf_lane0)
+                : _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (qs + 32)), shuf_lane1);
+            const __m256i pack = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+
+            // each 24-bit group holds seeds of two 16-bit LCG outputs, one output word per 4 bytes
+            const __m256i sa = _mm256_and_si256(pack, m12);
+            const __m256i sb = _mm256_srli_epi32(pack, 12);
+            const __m256i oa = _mm256_add_epi32(_mm256_mullo_epi32(sa, lcg_a), lcg_c);
+            const __m256i ob = _mm256_add_epi32(_mm256_mullo_epi32(sb, lcg_a), lcg_c);
+            const __m256i word = _mm256_or_si256(_mm256_and_si256(oa, m16), _mm256_slli_epi32(ob, 16));
+
+            const __m256i blo = _mm256_shuffle_epi8(lut, _mm256_and_si256(word, m4b));
+            const __m256i bhi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(word, 4), m4b));
+            const __m256i t0 = _mm256_unpacklo_epi8(blo, bhi);
+            const __m256i t1 = _mm256_unpackhi_epi8(blo, bhi);
+            const __m256i w0 = _mm256_permute2x128_si256(t0, t1, 0x20);
+            const __m256i w1 = _mm256_permute2x128_si256(t0, t1, 0x31);
+
+            const block_q8_0 * GGML_RESTRICT yb = y + 4*ib + 2*h;
+            const __m256i p0 = _mm256_madd_epi16(ggml_prq3_maddubs_s8(w0, _mm256_loadu_si256((const __m256i *) yb[0].qs)), ones);
+            const __m256i p1 = _mm256_madd_epi16(ggml_prq3_maddubs_s8(w1, _mm256_loadu_si256((const __m256i *) yb[1].qs)), ones);
+            sacc = _mm256_add_ps(sacc, _mm256_mul_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(yb[0].d))));
+            sacc = _mm256_add_ps(sacc, _mm256_mul_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(yb[1].d))));
+        }
+
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(sacc, _mm256_set1_ps(0.5f*ggml_table_f32_f8_e4m3[x[ib].d])));
+    }
+
+    __m128 res = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    *s = _mm_cvtss_f32(res);
+}
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+static inline __m512i ggml_prq3_maddubs_s8_512(const __m512i x, const __m512i y) {
+    const __mmask64 neg = _mm512_movepi8_mask(x);
+    const __m512i ax = _mm512_abs_epi8(x);
+    const __m512i sy = _mm512_mask_sub_epi8(y, neg, _mm512_setzero_si512(), y);
+    return _mm512_maddubs_epi16(ax, sy);
+}
+
+// PRQ3 block of 128 weights = 4 q8_0 blocks, one q8_0 block per 128-bit lane
+static void ggml_vec_dot_prq3_q8_0_avx512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
+    assert(n % QK_PRQ == 0);
+    static_assert(QK_PRQ == 4*QK8_0, "QK_PRQ must be 4 q8_0 blocks");
+
+    const block_prq3 * GGML_RESTRICT x = (const block_prq3 *) vx;
+    const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy;
+    const int nb = n / QK_PRQ;
+
+    // per 128-bit lane: 4 words of 3 bytes -> 4 dwords [b0, b1, b2, 0]
+    static const uint8_t shuf_bytes[64] = {
+        0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+        0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+        0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+        4, 5, 6, 0x80, 7, 8, 9, 0x80, 10, 11, 12, 0x80, 13, 14, 15, 0x80,
+    };
+    const __m512i shuf = _mm512_loadu_si512((const void *) shuf_bytes);
+    const __m512i lut  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m512i m12  = _mm512_set1_epi32(0xFFF);
+    const __m512i m16  = _mm512_set1_epi32(0xFFFF);
+    const __m512i m4b  = _mm512_set1_epi8(0x0F);
+    const __m512i lcg_a = _mm512_set1_epi32((int) PRQ_LCG_A);
+    const __m512i lcg_c = _mm512_set1_epi32((int) PRQ_LCG_C);
+    const __m512i ones  = _mm512_set1_epi16(1);
+
+    __m512 acc = _mm512_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * GGML_RESTRICT qs = x[ib].qs;
+        const __m128i l0 = _mm_loadu_si128((const __m128i *) (qs + 0));
+        const __m128i l1 = _mm_loadu_si128((const __m128i *) (qs + 12));
+        const __m128i l2 = _mm_loadu_si128((const __m128i *) (qs + 24));
+        const __m128i l3 = _mm_loadu_si128((const __m128i *) (qs + 32));
+        __m512i pack = _mm512_castsi128_si512(l0);
+        pack = _mm512_inserti32x4(pack, l1, 1);
+        pack = _mm512_inserti32x4(pack, l2, 2);
+        pack = _mm512_inserti32x4(pack, l3, 3);
+        pack = _mm512_shuffle_epi8(pack, shuf);
+
+        const __m512i sa = _mm512_and_si512(pack, m12);
+        const __m512i sb = _mm512_srli_epi32(pack, 12);
+        const __m512i oa = _mm512_add_epi32(_mm512_mullo_epi32(sa, lcg_a), lcg_c);
+        const __m512i ob = _mm512_add_epi32(_mm512_mullo_epi32(sb, lcg_a), lcg_c);
+        const __m512i word = _mm512_or_si512(_mm512_and_si512(oa, m16), _mm512_slli_epi32(ob, 16));
+
+        const __m512i blo = _mm512_shuffle_epi8(lut, _mm512_and_si512(word, m4b));
+        const __m512i bhi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(word, 4), m4b));
+        // t0 lane l: weights 32*l .. 32*l+15, t1 lane l: weights 32*l+16 .. 32*l+31
+        const __m512i t0 = _mm512_unpacklo_epi8(blo, bhi);
+        const __m512i t1 = _mm512_unpackhi_epi8(blo, bhi);
+
+        const block_q8_0 * GGML_RESTRICT yb = y + 4*ib;
+        __m512i y0 = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i *) yb[0].qs));
+        __m512i y1 = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i *) (yb[0].qs + 16)));
+        y0 = _mm512_inserti32x4(y0, _mm_loadu_si128((const __m128i *) yb[1].qs), 1);
+        y1 = _mm512_inserti32x4(y1, _mm_loadu_si128((const __m128i *) (yb[1].qs + 16)), 1);
+        y0 = _mm512_inserti32x4(y0, _mm_loadu_si128((const __m128i *) yb[2].qs), 2);
+        y1 = _mm512_inserti32x4(y1, _mm_loadu_si128((const __m128i *) (yb[2].qs + 16)), 2);
+        y0 = _mm512_inserti32x4(y0, _mm_loadu_si128((const __m128i *) yb[3].qs), 3);
+        y1 = _mm512_inserti32x4(y1, _mm_loadu_si128((const __m128i *) (yb[3].qs + 16)), 3);
+
+        const __m512i q = _mm512_add_epi32(
+            _mm512_madd_epi16(ggml_prq3_maddubs_s8_512(t0, y0), ones),
+            _mm512_madd_epi16(ggml_prq3_maddubs_s8_512(t1, y1), ones));
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(yb[0].d);
+        const float d1 = GGML_CPU_FP16_TO_FP32(yb[1].d);
+        const float d2 = GGML_CPU_FP16_TO_FP32(yb[2].d);
+        const float d3 = GGML_CPU_FP16_TO_FP32(yb[3].d);
+        const __m512 sc = _mm512_setr_ps(d0, d0, d0, d0, d1, d1, d1, d1, d2, d2, d2, d2, d3, d3, d3, d3);
+        const float dl = 0.5f * ggml_table_f32_f8_e4m3[x[ib].d];
+        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(q), sc), _mm512_set1_ps(dl)));
+    }
+
+    *s = _mm512_reduce_add_ps(acc);
+}
+#endif
+
 void ggml_vec_dot_prq3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
     UNUSED(by);
     UNUSED(bs);
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    ggml_vec_dot_prq3_q8_0_avx512(n, s, vx, vy);
+#elif defined(__AVX2__)
+    ggml_vec_dot_prq3_q8_0_avx2(n, s, vx, vy);
+#else
     ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, 1);
+#endif
 }
 
 void ggml_vec_dot_prq3_g16_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
