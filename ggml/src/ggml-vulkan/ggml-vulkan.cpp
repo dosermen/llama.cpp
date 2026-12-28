@@ -2084,6 +2084,7 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
         case GGML_TYPE_IQ4_XS:  block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
         case GGML_TYPE_MXFP4:   block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
         case GGML_TYPE_IQ4_NL:  block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
+        case GGML_TYPE_PRQ3:    block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + dm
         case GGML_TYPE_NVFP4:   block_a_size = std430_size({{32, 4}, {fp2_size, fp2_align}});                 break; // qs[8] + d_scales(vec2)
         case GGML_TYPE_Q2_K:    block_a_size = std430_size({{ 8, 4}, {u8v2, u8v2}, {fp2_size, fp2_align}});   break; // qs[2] + scales(u8vec2) + dm(vec2)
         case GGML_TYPE_Q3_K:    block_a_size = std430_size({{16, 4}, {fp2_size, fp2_align}});                 break; // qs[4] + d_scales(vec2)
@@ -2111,7 +2112,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
         case GGML_TYPE_IQ1_M:  lut_size = 2*2048;     break; // iq1s_grid[2048] (compact u16)
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS: lut_size = 16;         break; // kvalues_iq4nl[16] (int8)
-        case GGML_TYPE_MXFP4:  lut_size = 16;         break; // kvalues_mxfp4[16]
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_PRQ3:   lut_size = 16;         break; // kvalues_mxfp4[16]
         case GGML_TYPE_NVFP4:  lut_size = 16 + 4*256; break; // kvalues_mxfp4[16] + ue4m3_fp32_lut[256]
         default: break;
     }
@@ -2129,7 +2131,7 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
     const uint32_t mmid_row_ids = mul_mat_id ? (BN * 2u * (uint32_t)sizeof(uint16_t)) : 0u;
 
     // Signed quants declare buf_b_qsum: 2 int32_t per B block with MMQ_SUDOT, a single int32_t without
-    const bool b_sums = src0_type == GGML_TYPE_Q8_0 || src0_type == GGML_TYPE_MXFP4 || src0_type == GGML_TYPE_IQ4_NL ||
+    const bool b_sums = src0_type == GGML_TYPE_Q8_0 || src0_type == GGML_TYPE_MXFP4 || src0_type == GGML_TYPE_IQ4_NL || src0_type == GGML_TYPE_PRQ3 ||
                         src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_IQ3_S || src0_type == GGML_TYPE_IQ2_S ||
                         src0_type == GGML_TYPE_IQ2_XS || src0_type == GGML_TYPE_IQ2_XXS || src0_type == GGML_TYPE_IQ1_S || src0_type == GGML_TYPE_IQ1_M ||
                         src0_type == GGML_TYPE_Q3_K ||
@@ -3284,6 +3286,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
     std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_mmq_wg_denoms, m_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
 
+    // The shared *_mmq_wg_denoms follow the non-int warptiles, which can have a different BN.
+    auto int_tile = [](const std::vector<uint32_t>& wt, uint32_t align) -> vk_tile_config {
+        return {wt, {wt[1], wt[2], 1}, align};
+    };
+
     // N-first improves the GCN prefill sweep for these types.
     static constexpr std::array<ggml_type, 8> gcn_mmq_n_first_types = {
         GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
@@ -3309,8 +3316,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     };
     auto create_mmq_int = [&]() {
-        std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_wg_denoms, l_align}};
-        std::vector<vk_tile_config> tc_mmq_int_k = {{s_warptile_mmq_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int_k, l_mmq_wg_denoms, l_align}};
+        std::vector<vk_tile_config> tc_mmq_int = {int_tile(s_warptile_mmq_int, s_align), int_tile(m_warptile_mmq_int, m_align), int_tile(l_warptile_mmq_int, l_align)};
+        std::vector<vk_tile_config> tc_mmq_int_k = {int_tile(s_warptile_mmq_int_k, s_align), int_tile(m_warptile_mmq_int_k, m_align), int_tile(l_warptile_mmq_int_k, l_align)};
         sg_create_mmq({GGML_TYPE_Q2_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q2_0_q8_1", MATMUL_SHADERS(matmul_q2_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_q4_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_1_q8_1", MATMUL_SHADERS(matmul_q4_1_q8_1), sizeof(vk_mat_mat_push_constants), 3);
@@ -3320,6 +3327,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         sg_create_mmq({GGML_TYPE_MXFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_mxfp4_q8_1", MATMUL_SHADERS(matmul_mxfp4_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_iq4_nl_q8_1", MATMUL_SHADERS(matmul_iq4_nl_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_iq4_xs_q8_1", MATMUL_SHADERS(matmul_iq4_xs_q8_1), sizeof(vk_mat_mat_push_constants), 3);
+        sg_create_mmq({GGML_TYPE_PRQ3, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_prq3_q8_1", MATMUL_SHADERS(matmul_prq3_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q2_k_q8_1", MATMUL_SHADERS(matmul_q2_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q3_k_q8_1", MATMUL_SHADERS(matmul_q3_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q4_k_q8_1", MATMUL_SHADERS(matmul_q4_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
@@ -3334,8 +3342,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     };
     // int8 dot product MUL_MAT_ID pipelines (subgroup variant)
     auto create_mmqid_int = [&]() {
-        std::vector<vk_tile_config> tc_mmqid_int = {{s_warptile_mmqid_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid_int, l_mmq_wg_denoms, l_align}};
-        std::vector<vk_tile_config> tc_mmqid_int_k = {{s_warptile_mmqid_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid_int_k, l_mmq_wg_denoms, l_align}};
+        std::vector<vk_tile_config> tc_mmqid_int = {int_tile(s_warptile_mmqid_int, s_align), int_tile(m_warptile_mmqid_int, m_align), int_tile(l_warptile_mmqid_int, l_align)};
+        std::vector<vk_tile_config> tc_mmqid_int_k = {int_tile(s_warptile_mmqid_int_k, s_align), int_tile(m_warptile_mmqid_int_k, m_align), int_tile(l_warptile_mmqid_int_k, l_align)};
         sg_create_mmq({GGML_TYPE_Q2_0, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_q2_0_q8_1", MATMUL_SHADERS(matmul_id_subgroup_q2_0_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
         sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_q4_0_q8_1", MATMUL_SHADERS(matmul_id_subgroup_q4_0_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
         sg_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_q4_1_q8_1", MATMUL_SHADERS(matmul_id_subgroup_q4_1_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
@@ -3345,6 +3353,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         sg_create_mmq({GGML_TYPE_MXFP4, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_mxfp4_q8_1", MATMUL_SHADERS(matmul_id_subgroup_mxfp4_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
         sg_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_iq4_nl_q8_1", MATMUL_SHADERS(matmul_id_subgroup_iq4_nl_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
         sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_iq4_xs_q8_1", MATMUL_SHADERS(matmul_id_subgroup_iq4_xs_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+        sg_create_mmq({GGML_TYPE_PRQ3, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_prq3_q8_1", MATMUL_SHADERS(matmul_id_subgroup_prq3_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
         sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q2_k_q8_1", MATMUL_SHADERS(matmul_id_subgroup_q2_k_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
         sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q3_k_q8_1", MATMUL_SHADERS(matmul_id_subgroup_q3_k_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
         sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q4_k_q8_1", MATMUL_SHADERS(matmul_id_subgroup_q4_k_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
@@ -3733,6 +3742,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mmq_int();
             if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
                 create_mmqid_int();
+            }
+        } else if (device->integer_dot_product) {
+            // PRQ3 has no cooperative-matrix shader; expose its int8 MMQ pipeline on other devices.
+            std::vector<vk_tile_config> tc_mmq_int = {int_tile(s_warptile_mmq_int, s_align), int_tile(m_warptile_mmq_int, m_align), int_tile(l_warptile_mmq_int, l_align)};
+            sg_create_mmq({GGML_TYPE_PRQ3, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_prq3_q8_1", MATMUL_SHADERS(matmul_prq3_q8_1), sizeof(vk_mat_mat_push_constants), 3);
+            if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
+                std::vector<vk_tile_config> tc_mmqid_int = {int_tile(s_warptile_mmqid_int, s_align), int_tile(m_warptile_mmqid_int, m_align), int_tile(l_warptile_mmqid_int, l_align)};
+                sg_create_mmq({GGML_TYPE_PRQ3, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_prq3_q8_1", MATMUL_SHADERS(matmul_id_subgroup_prq3_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
             }
         }
     } else
@@ -10294,6 +10311,13 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
+    if (src0->type == GGML_TYPE_PRQ3 && y_kernel_type == GGML_TYPE_Q8_1 && mmp_map->size() > 1 &&
+        rows_per_expert <= 16 && ne01 > 64 && nei1 > 64) {
+        // Sparse experts fill only a small slice of a large int8 MMQ tile; the small tile
+        // has far less wasted row work (measured faster on PRQ3 prefill ubatches).
+        const vk_matmul_pipeline_pair& cfg = (*mmp_map)[0];
+        pipeline = (aligned && cfg.aligned) ? cfg.aligned : cfg.unaligned;
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -11265,11 +11289,14 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
         const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_NVIDIA ? 32 : 64;
         use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
     }
-    // PRQ has no matmul pipeline: the tiled path would dequantize the whole
-    // expert tensor to f16 (hundreds of MB per layer, exceeding the dispatch
-    // grid limit for large MoE tensors). Use the direct vector path instead.
-    if (src0->type == GGML_TYPE_PRQ2 || src0->type == GGML_TYPE_PRQ2_G32 || src0->type == GGML_TYPE_PRQ2_G16 ||
-        src0->type == GGML_TYPE_PRQ1 || src0->type == GGML_TYPE_PRQ3 || src0->type == GGML_TYPE_PRQ3_G16) {
+    // PRQ types without a matmul pipeline would dequantize the whole expert
+    // tensor to f16 on the tiled path (hundreds of MB per layer, exceeding the
+    // dispatch grid limit for large MoE tensors). Use the direct vector path
+    // unless an int8 MMQ pipeline exists (PRQ3).
+    const bool is_prq = src0->type == GGML_TYPE_PRQ2 || src0->type == GGML_TYPE_PRQ2_G32 || src0->type == GGML_TYPE_PRQ2_G16 ||
+        src0->type == GGML_TYPE_PRQ1 || src0->type == GGML_TYPE_PRQ3 || src0->type == GGML_TYPE_PRQ3_G16;
+    const bool prq3_can_mmq = !is_prq || ggml_vk_can_use_mmq(device, dst);
+    if (!prq3_can_mmq) {
         use_vec_id = true;
     }
 

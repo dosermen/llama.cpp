@@ -340,6 +340,52 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_PRQ3)
+// PRQ3 blocks hold 128 values in 49 bytes. Each iqs expands to 4 values of one 8-value LCG group.
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ibq = ib / 4;
+        const uint l = (ib & 3u) * 4u + (iqs >> 1);
+        const uint s = uint(data_a[ibq].qs[3 * l]) | (uint(data_a[ibq].qs[3 * l + 1]) << 8) | (uint(data_a[ibq].qs[3 * l + 2]) << 16);
+        const uint s12 = (iqs & 1u) != 0 ? (s >> 12) : (s & 0xFFFu);
+        const uint wn = (1664525u * s12 + 1013904223u) & 0xFFFFu;
+
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i8vec4(kvalues_mxfp4[(wn >>  0u) & 0xFu], kvalues_mxfp4[(wn >>  4u) & 0xFu],
+                                                           kvalues_mxfp4[(wn >>  8u) & 0xFu], kvalues_mxfp4[(wn >> 12u) & 0xFu])));
+
+        if (iqs == 0) {
+            buf_a[buf_ib].dm = FLOAT_TYPE(0.5f * e4m3_to_fp32(data_a[ibq].d));
+        }
+    } else {
+        buf_a[buf_ib].qs[iqs] = 0;
+
+        if (iqs == 0) {
+            buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].dm = buf_a[buf_ib].dm;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+    }
+    if (MMQ_SUDOT) {
+        q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
+    }
+
+    return ACC_TYPE(float(cache_a[ib_a].dm) * float(cache_b.ds.x) * float(q_sum));
+}
+#endif
+
 #if defined(DATA_A_IQ4_XS)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
