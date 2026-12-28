@@ -341,25 +341,30 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 #endif
 
 #if defined(DATA_A_PRQ3)
-// PRQ3 blocks hold 128 values in 49 bytes. Each iqs expands to 4 values of one 8-value LCG group.
-void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+// PRQ3 blocks hold 128 values in 49 bytes. One thread expands a pair of iqs words
+// (4 values each) that share the same 3-byte group.
+void block_a_to_shmem_pair(const uint buf_ib, const uint ib, const uint iqsp, const bool is_in_bounds) {
+    const uint iqs = iqsp * 2u;
     if (is_in_bounds) {
         const uint ibq = ib / 4;
-        const uint l = (ib & 3u) * 4u + (iqs >> 1);
+        const uint l = (ib & 3u) * 4u + iqsp;
         const uint s = uint(data_a[ibq].qs[3 * l]) | (uint(data_a[ibq].qs[3 * l + 1]) << 8) | (uint(data_a[ibq].qs[3 * l + 2]) << 16);
-        const uint s12 = (iqs & 1u) != 0 ? (s >> 12) : (s & 0xFFFu);
-        const uint wn = (1664525u * s12 + 1013904223u) & 0xFFFFu;
+        const uint wn0 = (1664525u * (s & 0xFFFu) + 1013904223u) & 0xFFFFu;
+        const uint wn1 = (1664525u * (s >> 12) + 1013904223u) & 0xFFFFu;
 
-        buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i8vec4(kvalues_mxfp4[(wn >>  0u) & 0xFu], kvalues_mxfp4[(wn >>  4u) & 0xFu],
-                                                           kvalues_mxfp4[(wn >>  8u) & 0xFu], kvalues_mxfp4[(wn >> 12u) & 0xFu])));
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i8vec4(kvalues_mxfp4[(wn0 >>  0u) & 0xFu], kvalues_mxfp4[(wn0 >>  4u) & 0xFu],
+                                                           kvalues_mxfp4[(wn0 >>  8u) & 0xFu], kvalues_mxfp4[(wn0 >> 12u) & 0xFu])));
+        buf_a[buf_ib].qs[iqs + 1] = mmq_a_store(pack32(i8vec4(kvalues_mxfp4[(wn1 >>  0u) & 0xFu], kvalues_mxfp4[(wn1 >>  4u) & 0xFu],
+                                                               kvalues_mxfp4[(wn1 >>  8u) & 0xFu], kvalues_mxfp4[(wn1 >> 12u) & 0xFu])));
 
-        if (iqs == 0) {
+        if (iqsp == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(0.5f * e4m3_to_fp32(data_a[ibq].d));
         }
     } else {
         buf_a[buf_ib].qs[iqs] = 0;
+        buf_a[buf_ib].qs[iqs + 1] = 0;
 
-        if (iqs == 0) {
+        if (iqsp == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
         }
     }
