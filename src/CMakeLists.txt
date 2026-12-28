@@ -9,6 +9,7 @@ llama_add_compile_flags()
 file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
 
 set(LLAMA_CORE_SOURCES
+    chunk_io.cpp
     llama.cpp
     llama-adapter.cpp
     llama-arch.cpp

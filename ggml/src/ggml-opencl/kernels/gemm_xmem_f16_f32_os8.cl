@@ -1,6 +1,12 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
+#ifdef cl_qcom_subgroup_uniform_load
 #pragma OPENCL EXTENSION cl_qcom_subgroup_uniform_load : enable
+#endif
+#ifdef cl_qcom_subgroup_constant_load
 #pragma OPENCL EXTENSION cl_qcom_subgroup_constant_load : enable
+#endif
 
 __constant sampler_t smp_zero = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 

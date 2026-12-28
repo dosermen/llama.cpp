@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 // Fused MoE activation reorder + q8_1 quantization for the dp4a prefill GEMM.
 // Combines kernel_moe_reorder_b (gather src1 rows per the post-router map) with

@@ -2226,6 +2226,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
+    mparams.chunk_readahead = params.chunk_readahead;
+    mparams.chunk_qd        = params.chunk_qd;
+
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {
@@ -2301,6 +2304,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
+    cparams.prefetch_weights = params.prefetch_weights;
 
     return cparams;
 }

@@ -546,7 +546,7 @@ docker run -it --rm -v "$(pwd):/app:Z" --device /dev/dri/renderD128:/dev/dri/ren
 On Debian or Ubuntu, install the Vulkan development package and Python:
 
 ```sh
-sudo apt-get install libvulkan-dev python3
+sudo apt-get install libvulkan-dev python3 glslc libshaderc-dev spirv-headers pkg-config
 ```
 
 You can also use the [LunarG Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/linux/getting_started.html). Source its `setup-env.sh` in the shell where you build.

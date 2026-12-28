@@ -576,6 +576,32 @@ llama_model_loader::llama_model_loader(
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
+    // folder mode (stage G-1): tensor data lives in <dir>/hot|cold/*.bin, meta.bin is only the gguf header
+    auto file_exists = [](const std::string & p) {
+        FILE * f = fopen(p.c_str(), "rb");
+        if (f) {
+            fclose(f);
+        }
+        return f != nullptr;
+    };
+    std::string fpath = fname;
+    std::string chunk_dir;
+    if (!fname.empty()) {
+        if (file_exists(fname + "/meta.bin") && file_exists(fname + "/index.bin")) {
+            chunk_dir = fname;
+            fpath     = fname + "/meta.bin";
+        } else {
+            const size_t sep = fname.find_last_of("/\\");
+            if (sep != std::string::npos && fname.compare(sep + 1, std::string::npos, "meta.bin") == 0) {
+                const std::string dir = fname.substr(0, sep);
+                if (file_exists(dir + "/index.bin")) {
+                    chunk_dir = dir;
+                    fpath     = fname;
+                }
+            }
+        }
+    }
+
     if (!fname.empty()) {
         // Load the main GGUF
         struct ggml_context * ctx = NULL;
@@ -584,17 +610,47 @@ llama_model_loader::llama_model_loader(
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
+        metadata_ptr.reset(gguf_init_from_file(fpath.c_str(), params));
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
-            throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
+            throw std::runtime_error(format("%s: failed to load model from %s", __func__, fpath.c_str()));
         }
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        files.emplace_back(new llama_file(fpath.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);
+
+        std::map<std::string, uint16_t> raw_idx;
+        if (!chunk_dir.empty()) {
+            uint64_t cs = 0, ss = 0;
+            std::vector<chunk_io_tensor> cts;
+            if (!chunk_load_index(chunk_dir, cs, ss, cts)) {
+                throw std::runtime_error(format("%s: failed to load chunk index from %s", __func__, chunk_dir.c_str()));
+            }
+
+            // raw tier: one file per tensor, mapped on demand instead of read into RAM
+            for (const auto & ct : cts) {
+                if (ct.raw.empty()) {
+                    continue;
+                }
+                const uint16_t idx = (uint16_t) files.size();
+                files.emplace_back(new llama_file((chunk_dir + "/" + ct.raw).c_str(), "rb", false));
+                raw_idx.emplace(ct.name, idx);
+                lazy.add_raw(ct.name, idx, (size_t) ct.size);
+            }
+
+            chunk_rd = std::make_unique<chunk_reader>();
+            chunk_rd->set_index(cs, std::move(cts));
+            if (!chunk_rd->open(chunk_dir)) {
+                throw std::runtime_error(format("%s: failed to open chunk folder %s", __func__, chunk_dir.c_str()));
+            }
+            chunk_bounds = (size_t) ss;
+            use_mmap     = false;
+            LLAMA_LOG_INFO("%s: folder mode: %s (%zu tensors, chunk size %" PRIu64 ", %zu raw)\n",
+                           __func__, chunk_dir.c_str(), chunk_rd->n_tensors(), cs, raw_idx.size());
+        }
 
         // Save tensors data offset of the main file.
         // For subsidiary files, `meta` tensor data offset must not be used,
@@ -607,7 +663,12 @@ llama_model_loader::llama_model_loader(
             }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+            const auto raw_it = raw_idx.find(tensor_name);
+            if (raw_it != raw_idx.end()) {
+                weights_map.emplace(tensor_name, llama_tensor_weight(cur, raw_it->second, 0));
+            } else {
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.at(0).get(), 0, metadata, cur, chunk_bounds));
+            }
         }
         auto paths = splits;
         uint16_t n_split = 0;
@@ -1206,6 +1267,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    // folder mode: the raw tier file is what this tensor is mapped from
+    if (raw_names.count(name) != 0) {
+        return true;
+    }
+
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
@@ -1608,6 +1674,16 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    // a lazy tensor is mapped from its own file; meta.bin cannot reach the tensor data
+    if (chunk_rd) {
+        const auto unmapped = lazy.without_raw();
+        if (!unmapped.empty()) {
+            throw std::runtime_error(format(
+                    "tensor '%s' is read on demand, but the chunk folder has no raw copy of it "
+                    "(re-split with the raw tier: gguf-chunk split -r auto)", unmapped[0].c_str()));
+        }
+    }
+
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -1732,7 +1808,13 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 
     const void * data = buf;
 
-    if (use_mmap) {
+    if (chunk_rd) {
+        GGML_ASSERT(buf != nullptr);
+        const size_t ci = chunk_rd->find_tensor(ggml_get_name(w.tensor));
+        if (ci == chunk_reader::npos || !chunk_rd->read_range(ci, offs, size, buf)) {
+            throw std::runtime_error(format("failed to read tensor '%s' from chunk folder", ggml_get_name(w.tensor)));
+        }
+    } else if (use_mmap) {
         data = (const uint8_t *) mappings.at(w.idx)->addr() + w.offs + offs;
     } else {
         GGML_ASSERT(buf != nullptr);
@@ -1782,7 +1864,7 @@ bool llama_model_loader::load_all_data(
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
+        if (use_mmap || check_tensors || chunk_rd) {
             return nullptr;
         }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
@@ -1883,7 +1965,8 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
-    for (struct ggml_tensor * cur : tensors) {
+    for (size_t ti = 0; ti < tensors.size(); ++ti) {
+        struct ggml_tensor * cur = tensors[ti];
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
@@ -1940,8 +2023,15 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                if (chunk_rd) {
+                    const size_t ci = chunk_rd->find_tensor(ggml_get_name(cur));
+                    if (ci == chunk_reader::npos || !chunk_rd->read_range(ci, 0, n_size, cur->data)) {
+                        throw std::runtime_error(format("failed to read tensor '%s' from chunk folder", ggml_get_name(cur)));
+                    }
+                } else {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -2020,8 +2110,15 @@ bool llama_model_loader::load_all_data(
                         }
                     }
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
-                    file->seek(aligned_offset, SEEK_SET);
-                    file->read_raw_unsafe(read_dst, read_size);
+                    if (chunk_rd) {
+                        const size_t ci = chunk_rd->find_tensor(ggml_get_name(cur));
+                        if (ci == chunk_reader::npos || !chunk_rd->read_range(ci, 0, n_size, read_dst + pad)) {
+                            throw std::runtime_error(format("failed to read tensor '%s' from chunk folder", ggml_get_name(cur)));
+                        }
+                    } else {
+                        file->seek(aligned_offset, SEEK_SET);
+                        file->read_raw_unsafe(read_dst, read_size);
+                    }
 
                     const uint8_t * data = read_dst + pad;
                     ggml_backend_tensor_set(cur, data, 0, n_size);
@@ -2030,6 +2127,11 @@ bool llama_model_loader::load_all_data(
                     }
                 }
             }
+        }
+
+        // stage the chunks of the next tensor while this one is consumed (design 4.4)
+        if (chunk_rd && ti + 1 < tensors.size() && get_weight(ggml_get_name(tensors[ti + 1]))) {
+            chunk_rd->prefetch(ggml_get_name(tensors[ti + 1]));
         }
 
         size_done += n_size;

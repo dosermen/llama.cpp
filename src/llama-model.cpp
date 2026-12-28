@@ -3055,6 +3055,24 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
     return res;
 }
 
+bool llama_model::is_mmap_tensor(const struct ggml_tensor * t) const {
+    if (!t || !t->data) {
+        return false;
+    }
+    const uint8_t * ptr  = (const uint8_t *) t->data;
+    const uint8_t * pend = ptr + ggml_nbytes(t);
+    for (const auto & m : pimpl->mappings) {
+        const uint8_t * base = (const uint8_t *) m->addr();
+        if (!base) {
+            continue;
+        }
+        if (ptr >= base && pend <= base + m->size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
     auto get_mscale = [](float scale, float mscale) {
         return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
@@ -3318,6 +3336,8 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.chunk_readahead             =*/ 4,
+        /*.chunk_qd                    =*/ 4,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

@@ -66,6 +66,7 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
+    bool prefetch_weights; // prefetch the mmap-backed weights of the graph before compute
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host

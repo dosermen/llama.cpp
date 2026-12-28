@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #define GELU_COEF_A     0.044715f
 #define GELU_QUICK_COEF -1.702f

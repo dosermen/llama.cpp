@@ -1079,6 +1079,9 @@ struct llama_model {
     // same, for the keys of the lightning indexer
     virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
 
+    // whether the tensor data lies entirely within one of the model's mmap regions
+    bool is_mmap_tensor(const struct ggml_tensor * t) const;
+
     // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
     // models override it to interpret legacy GGUF rope.scaling.* keys
     virtual float get_yarn_attn_factor(const llama_cparams & cparams) const;

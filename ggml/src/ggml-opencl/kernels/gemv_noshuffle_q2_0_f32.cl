@@ -1,4 +1,6 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #if Q2_0_MV_WIDE
 #define Q2_0_MV_ROWS 8

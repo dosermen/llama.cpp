@@ -1606,8 +1606,10 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     }
 
     if (path == FA_COOPMAT1) {
-        bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
-                        (!f32acc && device->coopmat_support_16x16x16_f16acc);
+        // The cm1 shader uses 16x16x16 (M=16). Accept a device that advertises either form;
+        // pipeline creation is the runtime probe, see the fallback in ggml_vk_load_shaders.
+        bool shape_ok = (f32acc && (device->coopmat_support_16x16x16_f32acc || device->coopmat_support_8x16x16_f32acc)) ||
+                        (!f32acc && (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc));
         vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip);
         bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
         if (!shmem_ok && params.flip) {
@@ -2497,6 +2499,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     std::array<uint32_t, 3> l_wg_denoms, m_wg_denoms, s_wg_denoms,
                             l_mmq_wg_denoms, m_mmq_wg_denoms, s_mmq_wg_denoms,
                             l_mmq_wg_denoms_k, m_mmq_wg_denoms_k, s_mmq_wg_denoms_k,
+                            l_mmq_cm1_wg_denoms, m_mmq_cm1_wg_denoms, s_mmq_cm1_wg_denoms,
                             l_mmq_cm1_wg_denoms_k, m_mmq_cm1_wg_denoms_k, s_mmq_cm1_wg_denoms_k,
                             l_mmqid_wg_denoms, m_mmqid_wg_denoms, s_mmqid_wg_denoms;
 
@@ -2599,6 +2602,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         m_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         s_warptile_mmq_cm1_int = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+
+        l_mmq_cm1_wg_denoms = { l_warptile_mmq_cm1_int[1], l_warptile_mmq_cm1_int[2], 1 };
+        m_mmq_cm1_wg_denoms = { m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1 };
+        s_mmq_cm1_wg_denoms = { s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1 };
 
         l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
@@ -2929,6 +2936,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #if defined(VK_KHR_cooperative_matrix)
     if (device->coopmat1_fa_support) {
+        try {
         for (auto &fa : device->pipeline_flash_attn_f32_f16) {
             if (fa.first.path != FA_COOPMAT1) continue;
             const uint32_t Br = fa.first.Br;
@@ -2996,6 +3004,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
                                     get_fa_spec_constants(device, fa.first), aligned ? Bc : 1, true,
                                     !fa_ds, !fa_ds ? fa_sgs : 0);
+        }
+        } catch (const vk::SystemError& e) {
+            GGML_LOG_WARN("ggml_vulkan: coopmat1 FA pipeline creation failed (%s), falling back to scalar FA\n", e.what());
+            device->coopmat1_fa_support = false;
         }
     }
 #endif
@@ -4440,20 +4452,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                              xe_fa_params.decode_params.out_row_per_wg_ph2, xe_fa_params.subgroup_size[1], xe_fa_params.decode_params.split_p_per_iter_ph2,
                                              xe_fa_params.decode_params.p_chunk_ph1, xe_fa_params.decode_params.out_col_per_wg_ph2,
                                              xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.decode_params.pipeline_flag_ph2 };
+            static const ggml_type kv_types[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
+            const size_t ik = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.k_type) - std::begin(kv_types);
+            const size_t iv = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.v_type) - std::begin(kv_types);
+            GGML_ASSERT(ik < std::size(kv_types) && iv < std::size(kv_types));
             if (pipeline_state.kv_rows) {
-                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1_rows", fa_decode_ph1_cm1_rows_len, fa_decode_ph1_cm1_rows_data, "main", 8, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
-                ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2_rows", fa_decode_ph2_cm1_rows_len, fa_decode_ph2_cm1_rows_data, "main", 6, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
+                static const char * ph1_names[] = { "xe_fa_decode_ph1_rows", "xe_fa_decode_ph1_rows_q8_0", "xe_fa_decode_ph1_rows_q4_0" };
+                static const size_t ph1_lens[]  = { fa_decode_ph1_cm1_rows_len, fa_decode_ph1_q8_0_cm1_rows_len, fa_decode_ph1_q4_0_cm1_rows_len };
+                static const char * ph1_datas[] = { fa_decode_ph1_cm1_rows_data, fa_decode_ph1_q8_0_cm1_rows_data, fa_decode_ph1_q4_0_cm1_rows_data };
+                static const char * ph2_names[] = { "xe_fa_decode_ph2_rows", "xe_fa_decode_ph2_rows_q8_0", "xe_fa_decode_ph2_rows_q4_0" };
+                static const size_t ph2_lens[]  = { fa_decode_ph2_cm1_rows_len, fa_decode_ph2_q8_0_cm1_rows_len, fa_decode_ph2_q4_0_cm1_rows_len };
+                static const char * ph2_datas[] = { fa_decode_ph2_cm1_rows_data, fa_decode_ph2_q8_0_cm1_rows_data, fa_decode_ph2_q4_0_cm1_rows_data };
+                ggml_vk_create_pipeline(device, pipelines.first, ph1_names[ik], ph1_lens[ik], ph1_datas[ik], "main", 8, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
+                ggml_vk_create_pipeline(device, pipelines.second, ph2_names[iv], ph2_lens[iv], ph2_datas[iv], "main", 6, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
             } else {
-                static const ggml_type kv_types[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
                 static const char * ph1_names[] = { "xe_fa_decode_ph1", "xe_fa_decode_ph1_q8_0", "xe_fa_decode_ph1_q4_0" };
                 static const size_t ph1_lens[]  = { fa_decode_ph1_cm1_len, fa_decode_ph1_q8_0_cm1_len, fa_decode_ph1_q4_0_cm1_len };
                 static const char * ph1_datas[] = { fa_decode_ph1_cm1_data, fa_decode_ph1_q8_0_cm1_data, fa_decode_ph1_q4_0_cm1_data };
                 static const char * ph2_names[] = { "xe_fa_decode_ph2", "xe_fa_decode_ph2_q8_0", "xe_fa_decode_ph2_q4_0" };
                 static const size_t ph2_lens[]  = { fa_decode_ph2_cm1_len, fa_decode_ph2_q8_0_cm1_len, fa_decode_ph2_q4_0_cm1_len };
                 static const char * ph2_datas[] = { fa_decode_ph2_cm1_data, fa_decode_ph2_q8_0_cm1_data, fa_decode_ph2_q4_0_cm1_data };
-                const size_t ik = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.k_type) - std::begin(kv_types);
-                const size_t iv = std::find(std::begin(kv_types), std::end(kv_types), pipeline_state.v_type) - std::begin(kv_types);
-                GGML_ASSERT(ik < std::size(kv_types) && iv < std::size(kv_types));
                 ggml_vk_create_pipeline(device, pipelines.first, ph1_names[ik], ph1_lens[ik], ph1_datas[ik], "main", 7, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
                 ggml_vk_create_pipeline(device, pipelines.second, ph2_names[iv], ph2_lens[iv], ph2_datas[iv], "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
             }
@@ -5348,13 +5366,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         // cm1 is used only when cm2 is unavailable; capped at 64x128 (due to shared memory size).
-        // Requires 16x16x16 f16-acc since that's the fragment shape hard-coded in the shader.
+        // Requires an advertised 16x16x16 or 8x16x16 f16-acc shape; TM follows the one we have.
         // Subgroup size must be 32 or 64 (to keep WG_SIZE sane) and we need
         // subgroup_size_control to force the driver to actually use it.
         bool conv2d_use_cm1 = false;
 #if defined(VK_KHR_cooperative_matrix)
         conv2d_use_cm1 = !device->coopmat2 &&
-                         device->coopmat_support && device->coopmat_support_16x16x16_f16acc &&
+                         device->coopmat_support &&
+                         (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc) &&
                          device->subgroup_size_control &&
                          (device->subgroup_size == 32 || device->subgroup_size == 64) &&
                          s != CONV_SHAPE_128x128;
@@ -5374,10 +5393,71 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             conv2d_use_cm1 = false;
         }
 
+#if defined(VK_KHR_cooperative_matrix)
+        // The cm1 fragment shape is a spec constant. Probe the driver with one
+        // throwaway pipeline per candidate: creation can fail when the driver rejects
+        // a shape it does not advertise. The verdict is cached on the device, the
+        // walk runs again for every lazy pipeline compile.
+        auto probe_conv_cm1_tm = [&](uint32_t tm) -> bool {
+            vk_pipeline probe = std::make_shared<vk_pipeline_struct>();
+            probe->name               = "conv2d_cm1_probe";
+            probe->push_constant_size = sizeof(vk_op_conv2d_push_constants);
+            probe->parameter_count    = 3;
+            probe->wg_denoms          = { conv2d_BS.K, 1, 1 };
+            probe->align              = 1;
+            // ids 0..6 base, 7..14 stride/pad/dil, 15 aligned, 16 csh, 17 WM, 18 WN, 19 split_k, 20 TM
+            std::vector<uint32_t> probe_spec = {
+                256, conv2d_BS.K, conv2d_BS.CRS, conv2d_BS.NPQ, conv2d_TS_K, use_collectives, conv2d_cm1_shmem_pad,
+                1, 1, 0, 0, 1, 1, 1, 1,
+                0,
+                1, 16, 16, 1, tm,
+            };
+            bool ok = true;
+            compile_lock.unlock();  // create_pipeline_func takes compile_mutex on its own
+            try {
+                ggml_vk_create_pipeline_func(device, probe, conv2d_f32_cm1_len, conv2d_f32_cm1_data, "main", 3,
+                                             { conv2d_BS.K, 1, 1 }, probe_spec, true, true, device->subgroup_size);
+            } catch (const vk::SystemError&) {
+                ok = false;
+            }
+            compile_lock.lock();
+            // null handles destroy fine; the expired weak entry in all_pipelines is skipped at teardown
+            ggml_vk_destroy_pipeline(device->device, probe);
+            return ok;
+        };
+#endif
+
+        uint32_t conv2d_TM = 16;
+        if (conv2d_use_cm1) {
+            if (device->conv2d_cm1_tm < 0) {
+                device->conv2d_cm1_tm = 0;
+                // preferred shape first: declared 8x16x16 wins on B580 (TM16 was
+                // 3.6% slower in the A/B), 16x16x16 stays as a fallback
+                for (uint32_t tm : { 8u, 16u }) {
+#if defined(VK_KHR_cooperative_matrix)
+                    if (probe_conv_cm1_tm(tm)) {
+                        device->conv2d_cm1_tm = (int32_t)tm;
+                        break;
+                    }
+#endif
+                }
+                if (device->conv2d_cm1_tm == 0) {
+                    GGML_LOG_WARN("ggml_vulkan: conv2d cm1 probe rejected all fragment shapes, using scalar conv\n");
+                } else {
+                    GGML_LOG_INFO("ggml_vulkan: conv2d cm1 probe accepted fragment TM=%d\n", device->conv2d_cm1_tm);
+                }
+            }
+            if (device->conv2d_cm1_tm > 0) {
+                conv2d_TM = (uint32_t)device->conv2d_cm1_tm;
+            } else {
+                conv2d_use_cm1 = false;
+            }
+        }
+
         uint32_t conv2d_WM = 16, conv2d_WN = 16;  // cm1 subgroup tile, ignored otherwise
         if (conv2d_use_cm1) {
             conv2d_SHMEM_PAD = conv2d_cm1_shmem_pad;
-            // 16x16x16 fragments; pick WM/WN to keep WG_SIZE at 256
+            // fragment tiles; pick WM/WN to keep WG_SIZE at 256
             // (i.e. 8 subgroups for sg=32, 4 subgroups for sg=64).
             const bool sg64 = (device->subgroup_size == 64);
             switch (s) {
@@ -5435,6 +5515,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
             spec_constants_cpy.push_back(state.split_k); \
+            spec_constants_cpy.push_back(conv2d_TM); \
             ggml_vk_create_pipeline( \
                 device, c.second, #name #type_suffix, \
                 name##type_suffix##shader_suffix##_len, name##type_suffix##shader_suffix##_data, "main", 3, \
@@ -5483,6 +5564,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
             spec_constants_cpy.push_back(state.split_k); \
+            spec_constants_cpy.push_back(conv2d_TM); \
             ggml_vk_create_pipeline( \
                 device, c.second, "conv3d" #type_suffix, \
                 conv3d##type_suffix##shader_suffix##_len, conv3d##type_suffix##shader_suffix##_data, "main", 3, \
@@ -6489,6 +6571,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                         if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
                             device->coopmat_support_16x16x16_f32acc = true;
                         }
+                        if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                            device->coopmat_support_8x16x16_f32acc = true;
+                        }
                     } else if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat16 &&
                                (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat16) {
                         // coopmat sizes not set yet
@@ -6503,6 +6588,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                         }
                         if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
                             device->coopmat_support_16x16x16_f16acc = true;
+                        }
+                        if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                            device->coopmat_support_8x16x16_f16acc = true;
                         }
                         if (prop.MSize == 16 && prop.NSize == 8 && prop.KSize == 16) {
                             device->coopmat_support_16x8x16_f16acc = true;
@@ -6552,6 +6640,17 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->coopmat_bf16_acc_support = true;
                 }
 #endif
+            }
+
+            // debug override: test driver behavior with an unadvertised shape
+            if (const char * e = getenv("GGML_VULKAN_FORCE_CM_SHAPE")) {
+                uint32_t fm = 0, fn = 0, fk = 0;
+                if (sscanf(e, "%ux%ux%u", &fm, &fn, &fk) == 3 && fm > 0 && fn > 0 && fk > 0) {
+                    device->coopmat_m = fm;
+                    device->coopmat_n = fn;
+                    device->coopmat_k = fk;
+                    GGML_LOG_INFO("ggml_vulkan: GGML_VULKAN_FORCE_CM_SHAPE=%s overrides coopmat shape\n", e);
+                }
             }
 
             if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
@@ -11166,6 +11265,13 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
         const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_NVIDIA ? 32 : 64;
         use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
     }
+    // PRQ has no matmul pipeline: the tiled path would dequantize the whole
+    // expert tensor to f16 (hundreds of MB per layer, exceeding the dispatch
+    // grid limit for large MoE tensors). Use the direct vector path instead.
+    if (src0->type == GGML_TYPE_PRQ2 || src0->type == GGML_TYPE_PRQ2_G32 || src0->type == GGML_TYPE_PRQ2_G16 ||
+        src0->type == GGML_TYPE_PRQ1 || src0->type == GGML_TYPE_PRQ3 || src0->type == GGML_TYPE_PRQ3_G16) {
+        use_vec_id = true;
+    }
 
     return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
@@ -11528,9 +11634,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
     const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
     auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
+    const bool xe_fa_kv_f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    // quantized K/V runs the decode kernel for rows too (rows+q4_0/q8_0, or the f16 scratch)
     const bool xe_fa_kv_ok = xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
-                             ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
-                              (xe_fa_decode && !kv_rows && ctx->device->architecture == INTEL_XE2));
+                             (xe_fa_kv_f16 || (xe_fa_decode && ctx->device->architecture == INTEL_XE2));
     auto tensor_aligned_for_xe_fa = [&](const ggml_tensor * t) {
         if (t->type == GGML_TYPE_F16) {
             return tensor_aligned_with(t, 16u);
@@ -11551,7 +11658,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
     // the xe prefill kernel reads row lists compacted into a dense scratch
-    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
+    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && xe_fa_kv_f16 && !xe_fa_decode;
     // compact row lists in a pre-pass instead of gathering in the FA shader
     const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
@@ -11849,7 +11956,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // quantized K/V prefill reads the f16 copy written by the dequant pass
     const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
-    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    const bool xe_fa_prefill_ok = xe_fa_dequant_prefill || (xe_fa_candidate && xe_fa_kv_f16);
+    bool xe_fa_opt = (xe_fa_decode ? xe_fa_candidate : xe_fa_prefill_ok) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
@@ -11857,6 +11965,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     size_t size_p = 0;
     size_t size_group_max = 0;
     size_t size_decode_temp = 0;
+    size_t xe_fa_temp_base = 0;
     vk_xe_fa_tuning_params xe_fa_params {};
 
     {
@@ -11884,7 +11993,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     xe_fa_opt = false;
                 }
             } else {
-                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins, use_kv_rows, k->type, v->type };
+                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins, use_kv_rows, k_type_eff, v_type_eff };
                 decode_state.unaligned_seq_len = KV % 256 != 0;
                 xe_fa_params = get_xe_fa_tuning_params(ctx->device, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
@@ -11894,7 +12003,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 size_q_staging = neq0 * neq1 * (neq2 * neq3 + q_head_padding) * sizeof(ggml_fp16_t);
                 size_p = neq1 * neq2 * p_dim * neq3 * sizeof(ggml_fp16_t);
                 size_group_max = neq1 * neq2 * max_dim * neq3 * sizeof(float);
-                size_decode_temp = size_q_staging + size_p + size_group_max;
+                xe_fa_temp_base = use_dequant_kv ? ROUNDUP_POW2(dequant_kv_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment) : 0;
+                size_decode_temp = xe_fa_temp_base + size_q_staging + size_p + size_group_max;
                 uint32_t ph1_wg1 = CEIL_DIV(KV, xe_fa_params.decode_params.p_chunk_ph1);
                 if (xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize &&
                     ph1_wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
@@ -12204,7 +12314,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
         if (xe_fa_use_2phases) {
             auto to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, q, nullptr, GGML_TYPE_F16);
-            size_t temp_buf_offset = 0;
+            size_t temp_buf_offset = xe_fa_temp_base;
             vk_subbuffer q_temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x, temp_buf_offset);
             temp_buf_offset += size_q_staging;
             vk_subbuffer p_temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x, temp_buf_offset);
@@ -12310,7 +12420,8 @@ static vk_conv_shapes ggml_vk_conv_base_shape(ggml_backend_vk_context * ctx, uin
     // 128x128 isn't used with cm1 due to shared memory size; fall through to a smaller tile.
     bool allow_128x128 = true;
 #if defined(VK_KHR_cooperative_matrix)
-    if (!ctx->device->coopmat2 && ctx->device->coopmat_support && ctx->device->coopmat_support_16x16x16_f16acc) {
+    if (!ctx->device->coopmat2 && ctx->device->coopmat_support &&
+        (ctx->device->coopmat_support_16x16x16_f16acc || ctx->device->coopmat_support_8x16x16_f16acc)) {
         allow_128x128 = false;
     }
 #endif
@@ -19821,6 +19932,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
+                match_pattern(unary_mul_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
                 match_pattern(hc_post_sigmoid_gate_pattern, j)) {
                 continue;

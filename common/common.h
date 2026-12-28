@@ -642,6 +642,11 @@ struct common_params {
         bool cpu_share     = false;
     } moe_cache_fit_keep;
 
+    bool prefetch_weights = false; // prefetch the mmap-backed weights used by the graph before each compute
+
+    int chunk_readahead = 4; // chunk folder: chunks staged ahead of the current tensor (0 = off)
+    int chunk_qd        = 4; // chunk folder: parallel direct reads (1 = single thread)
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

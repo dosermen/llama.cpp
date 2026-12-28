@@ -1,8 +1,14 @@
+#ifdef cl_khr_fp16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 
 #ifdef cl_qcom_reqd_sub_group_size
+#ifdef cl_khr_subgroups
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#endif
+#ifdef cl_qcom_reqd_sub_group_size
 #pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
+#endif
 __attribute__((qcom_reqd_sub_group_size("half")))
 #endif
 kernel void kernel_mul_mv_id_f32_f32(
