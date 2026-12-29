@@ -609,6 +609,164 @@ static void ggml_vec_dot_prq3_q8_0_avx512(int n, float * GGML_RESTRICT s, const 
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+// dot one q8_0 row (4 blocks) against a decoded PRQ3 weight block
+static inline __m512 ggml_prq3_block_dot_q8_avx512(__m512i ax0, __mmask64 neg0, __m512i ax1, __mmask64 neg1,
+                                                   const block_q8_0 * GGML_RESTRICT yb, float dl,
+                                                   __m512i ones, __m512i zero, __m512 acc) {
+    __m512i y0 = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i *) yb[0].qs));
+    __m512i y1 = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i *) (yb[0].qs + 16)));
+    y0 = _mm512_inserti32x4(y0, _mm_loadu_si128((const __m128i *) yb[1].qs), 1);
+    y1 = _mm512_inserti32x4(y1, _mm_loadu_si128((const __m128i *) (yb[1].qs + 16)), 1);
+    y0 = _mm512_inserti32x4(y0, _mm_loadu_si128((const __m128i *) yb[2].qs), 2);
+    y1 = _mm512_inserti32x4(y1, _mm_loadu_si128((const __m128i *) (yb[2].qs + 16)), 2);
+    y0 = _mm512_inserti32x4(y0, _mm_loadu_si128((const __m128i *) yb[3].qs), 3);
+    y1 = _mm512_inserti32x4(y1, _mm_loadu_si128((const __m128i *) (yb[3].qs + 16)), 3);
+
+    const __m512i sy0 = _mm512_mask_sub_epi8(y0, neg0, zero, y0);
+    const __m512i sy1 = _mm512_mask_sub_epi8(y1, neg1, zero, y1);
+    const __m512i q = _mm512_add_epi32(
+        _mm512_madd_epi16(_mm512_maddubs_epi16(ax0, sy0), ones),
+        _mm512_madd_epi16(_mm512_maddubs_epi16(ax1, sy1), ones));
+
+    const float d0 = GGML_CPU_FP16_TO_FP32(yb[0].d) * dl;
+    const float d1 = GGML_CPU_FP16_TO_FP32(yb[1].d) * dl;
+    const float d2 = GGML_CPU_FP16_TO_FP32(yb[2].d) * dl;
+    const float d3 = GGML_CPU_FP16_TO_FP32(yb[3].d) * dl;
+    const __m512 sc = _mm512_setr_ps(d0, d0, d0, d0, d1, d1, d1, d1, d2, d2, d2, d2, d3, d3, d3, d3);
+    return _mm512_fmadd_ps(_mm512_cvtepi32_ps(q), sc, acc);
+}
+
+// decode one PRQ3 weight block and return its scale with the sign masks / magnitudes
+static inline float ggml_prq3_decode_prep_avx512(const block_prq3 * GGML_RESTRICT x,
+                                                 __m512i shuf, __m512i lut, __m512i m12, __m512i m16, __m512i m4b,
+                                                 __m512i lcg_a, __m512i lcg_c,
+                                                 __m512i * ax0, __mmask64 * neg0, __m512i * ax1, __mmask64 * neg1) {
+    const uint8_t * GGML_RESTRICT qs = x->qs;
+    const __m128i l0 = _mm_loadu_si128((const __m128i *) (qs + 0));
+    const __m128i l1 = _mm_loadu_si128((const __m128i *) (qs + 12));
+    const __m128i l2 = _mm_loadu_si128((const __m128i *) (qs + 24));
+    const __m128i l3 = _mm_loadu_si128((const __m128i *) (qs + 32));
+    __m512i pack = _mm512_castsi128_si512(l0);
+    pack = _mm512_inserti32x4(pack, l1, 1);
+    pack = _mm512_inserti32x4(pack, l2, 2);
+    pack = _mm512_inserti32x4(pack, l3, 3);
+    pack = _mm512_shuffle_epi8(pack, shuf);
+
+    const __m512i sa = _mm512_and_si512(pack, m12);
+    const __m512i sb = _mm512_srli_epi32(pack, 12);
+    const __m512i oa = _mm512_add_epi32(_mm512_mullo_epi32(sa, lcg_a), lcg_c);
+    const __m512i ob = _mm512_add_epi32(_mm512_mullo_epi32(sb, lcg_a), lcg_c);
+    const __m512i word = _mm512_or_si512(_mm512_and_si512(oa, m16), _mm512_slli_epi32(ob, 16));
+
+    const __m512i blo = _mm512_shuffle_epi8(lut, _mm512_and_si512(word, m4b));
+    const __m512i bhi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(word, 4), m4b));
+    const __m512i t0 = _mm512_unpacklo_epi8(blo, bhi);
+    const __m512i t1 = _mm512_unpackhi_epi8(blo, bhi);
+
+    *ax0  = _mm512_abs_epi8(t0);
+    *ax1  = _mm512_abs_epi8(t1);
+    *neg0 = _mm512_movepi8_mask(t0);
+    *neg1 = _mm512_movepi8_mask(t1);
+    return 0.5f * ggml_table_f32_f8_e4m3[x->d];
+}
+
+static void ggml_vec_dot_prq3_q8_0_avx512_multi(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy, int ny) {
+    assert(n % QK_PRQ == 0);
+    static_assert(QK_PRQ == 4*QK8_0, "QK_PRQ must be 4 q8_0 blocks");
+
+    const block_prq3 * GGML_RESTRICT x = (const block_prq3 *) vx;
+    const int nb = n / QK_PRQ;
+
+    static const uint8_t shuf_bytes[64] = {
+        0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+        0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+        0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+        4, 5, 6, 0x80, 7, 8, 9, 0x80, 10, 11, 12, 0x80, 13, 14, 15, 0x80,
+    };
+    const __m512i shuf = _mm512_loadu_si512((const void *) shuf_bytes);
+    const __m512i lut  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m512i m12  = _mm512_set1_epi32(0xFFF);
+    const __m512i m16  = _mm512_set1_epi32(0xFFFF);
+    const __m512i m4b  = _mm512_set1_epi8(0x0F);
+    const __m512i lcg_a = _mm512_set1_epi32((int) PRQ_LCG_A);
+    const __m512i lcg_c = _mm512_set1_epi32((int) PRQ_LCG_C);
+    const __m512i ones  = _mm512_set1_epi16(1);
+    const __m512i zero  = _mm512_setzero_si512();
+
+    int iy = 0;
+    while (iy < ny) {
+        const int rem = ny - iy;
+        if (rem >= 8) {
+            const block_q8_0 * GGML_RESTRICT y0 = (const block_q8_0 *) vy[iy + 0];
+            const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) vy[iy + 1];
+            const block_q8_0 * GGML_RESTRICT y2 = (const block_q8_0 *) vy[iy + 2];
+            const block_q8_0 * GGML_RESTRICT y3 = (const block_q8_0 *) vy[iy + 3];
+            const block_q8_0 * GGML_RESTRICT y4 = (const block_q8_0 *) vy[iy + 4];
+            const block_q8_0 * GGML_RESTRICT y5 = (const block_q8_0 *) vy[iy + 5];
+            const block_q8_0 * GGML_RESTRICT y6 = (const block_q8_0 *) vy[iy + 6];
+            const block_q8_0 * GGML_RESTRICT y7 = (const block_q8_0 *) vy[iy + 7];
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps(), a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+            for (int ib = 0; ib < nb; ++ib) {
+                __m512i ax0, ax1; __mmask64 n0, n1;
+                const float dl = ggml_prq3_decode_prep_avx512(&x[ib], shuf, lut, m12, m16, m4b, lcg_a, lcg_c, &ax0, &n0, &ax1, &n1);
+                a0 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y0 + 4*ib, dl, ones, zero, a0);
+                a1 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y1 + 4*ib, dl, ones, zero, a1);
+                a2 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y2 + 4*ib, dl, ones, zero, a2);
+                a3 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y3 + 4*ib, dl, ones, zero, a3);
+                a4 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y4 + 4*ib, dl, ones, zero, a4);
+                a5 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y5 + 4*ib, dl, ones, zero, a5);
+                a6 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y6 + 4*ib, dl, ones, zero, a6);
+                a7 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y7 + 4*ib, dl, ones, zero, a7);
+            }
+            s[iy + 0] = _mm512_reduce_add_ps(a0);
+            s[iy + 1] = _mm512_reduce_add_ps(a1);
+            s[iy + 2] = _mm512_reduce_add_ps(a2);
+            s[iy + 3] = _mm512_reduce_add_ps(a3);
+            s[iy + 4] = _mm512_reduce_add_ps(a4);
+            s[iy + 5] = _mm512_reduce_add_ps(a5);
+            s[iy + 6] = _mm512_reduce_add_ps(a6);
+            s[iy + 7] = _mm512_reduce_add_ps(a7);
+            iy += 8;
+        } else if (rem >= 4) {
+            const block_q8_0 * GGML_RESTRICT y0 = (const block_q8_0 *) vy[iy + 0];
+            const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) vy[iy + 1];
+            const block_q8_0 * GGML_RESTRICT y2 = (const block_q8_0 *) vy[iy + 2];
+            const block_q8_0 * GGML_RESTRICT y3 = (const block_q8_0 *) vy[iy + 3];
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            for (int ib = 0; ib < nb; ++ib) {
+                __m512i ax0, ax1; __mmask64 n0, n1;
+                const float dl = ggml_prq3_decode_prep_avx512(&x[ib], shuf, lut, m12, m16, m4b, lcg_a, lcg_c, &ax0, &n0, &ax1, &n1);
+                a0 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y0 + 4*ib, dl, ones, zero, a0);
+                a1 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y1 + 4*ib, dl, ones, zero, a1);
+                a2 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y2 + 4*ib, dl, ones, zero, a2);
+                a3 = ggml_prq3_block_dot_q8_avx512(ax0, n0, ax1, n1, y3 + 4*ib, dl, ones, zero, a3);
+            }
+            s[iy + 0] = _mm512_reduce_add_ps(a0);
+            s[iy + 1] = _mm512_reduce_add_ps(a1);
+            s[iy + 2] = _mm512_reduce_add_ps(a2);
+            s[iy + 3] = _mm512_reduce_add_ps(a3);
+            iy += 4;
+        } else {
+            for (; iy < ny; ++iy) {
+                ggml_vec_dot_prq3_q8_0_avx512(n, &s[iy], vx, vy[iy]);
+            }
+        }
+    }
+}
+#endif
+
+void ggml_vec_dot_prq3_q8_0_multi(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy, int ny) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    ggml_vec_dot_prq3_q8_0_avx512_multi(n, s, vx, vy, ny);
+#else
+    for (int iy = 0; iy < ny; ++iy) {
+        ggml_vec_dot_prq3_q8_0(n, &s[iy], 0, vx, 0, vy[iy], 0, 1);
+    }
+#endif
+}
+
 void ggml_vec_dot_prq3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

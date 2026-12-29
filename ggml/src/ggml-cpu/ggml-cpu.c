@@ -1668,6 +1668,36 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     float tmp[16];
 
+    // PRQ3 prefill: one weight row is decoded once and dotted against several token rows
+    if (type == GGML_TYPE_PRQ3 && dst->type == GGML_TYPE_F32 && ir1_end - ir1_start > 1) {
+        const int64_t max_grp = 8;
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += max_grp) {
+            const int64_t ng = (ir1_end - iir1 < max_grp) ? (ir1_end - iir1) : max_grp;
+            const void * yrows[8];
+            char * drows[8];
+            for (int64_t g = 0; g < ng; ++g) {
+                const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, iir1 + g);
+                const int64_t slot = row_mapping.i1;
+                const int64_t tok  = row_mapping.i2;
+                const int64_t i11  = slot % ne11;
+                const int64_t i12  = tok;
+                yrows[g] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11 + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+                drows[g] = (char *) dst->data + (slot*nb1 + tok*nb2);
+            }
+            for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                float sum[8];
+                ggml_vec_dot_prq3_q8_0_multi(ne00, sum, src0_cur + ir0*nb01, yrows, (int) ng);
+                for (int64_t g = 0; g < ng; ++g) {
+                    *(float *) (drows[g] + ir0*nb0) = sum[g];
+                }
+            }
+        }
+        return;
+    }
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
