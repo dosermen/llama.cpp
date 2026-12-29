@@ -1113,6 +1113,27 @@ const int8_t kvalues_mxfp4_const[16] = {
 shared int8_t kvalues_mxfp4[16];
 #endif
 
+#if defined(DATA_A_PRQ3) && !defined(USE_OCP_FP4)
+// E2M1 code to float, arithmetic only: the 8 magnitudes live in a 32-bit nibble table and the sign
+// flips bit 31, so there is no per-weight shared memory lookup.
+float prq3_e2m1(const uint w) {
+    const uint c = w & 15u;
+    const uint g = (0xC8643210u >> ((c & 7u) << 2)) & 15u;
+    return uintBitsToFloat(floatBitsToUint(float(g)) ^ ((c & 8u) << 28));
+}
+
+// E4M3 scale byte to float (sign and subnormals included), 0.5 * value, arithmetic only.
+float prq3_e4m3_scale(const uint x) {
+    const uint e = (x >> 3) & 0xFu;
+    const uint m = x & 7u;
+    const uint normal = ((e + 120u) << 23) | (m << 20);
+    const uint subnormal = floatBitsToUint(float(m) * (1.0 / 512.0));
+    const uint magnitude = e == 0u ? subnormal : normal;
+    const uint bits = (x & 0x7Fu) == 0x7Fu ? 0x7FC00000u : magnitude;
+    return 0.5 * uintBitsToFloat(bits | ((x & 0x80u) << 24));
+}
+#endif
+
 #if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
 // Cover all scale bytes accepted by ggml_validate_row_data.
 // ue4m3_to_fp32_build() masks the exponent and mantissa, but checks the full byte for 0 and 0x7F.

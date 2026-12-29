@@ -147,6 +147,38 @@ void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout flo
         }
     }
 }
+#elif defined(DATA_A_PRQ3)
+// PRQ3: each 3-byte group holds two 12-bit seeds, each expands through the 16-bit LCG to 4 E2M1 codes.
+// A lane keeps its byte group across steps, so one LCG evaluation yields all 8 weights of the group, and the
+// block scale is applied once to their dot product. The codes decode arithmetically, only the block scale
+// comes from a shared table.
+void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
+    const uint step_cols = 8u * ROW_LANES;
+    const uint l3 = 3u * (lane & 15u);
+    const uint ib_step = step_cols / QUANT_K;
+    uint ib = ib_first + (lane >> 4);
+    uint yidx = b_base + 2u * lane;
+    [[unroll]] for (uint step = 0; step < (K + step_cols - 1) / step_cols; ++step) {
+        const uint col = step * step_cols + 8u * lane;
+        if (K % step_cols != 0 && col >= K) {
+            continue;
+        }
+        const vec4 bv0 = data_b4[yidx];
+        const vec4 bv1 = data_b4[yidx + 1];
+        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+            const uint ibi = ib + i * (K / QUANT_K);
+            const uint s24 = uint(data_a[ibi].qs[l3]) | (uint(data_a[ibi].qs[l3 + 1u]) << 8) | (uint(data_a[ibi].qs[l3 + 2u]) << 16);
+            const uint w0 = (26125u * (s24 & 0xFFFu) + 62303u) & 0xFFFFu;
+            const uint w1 = (26125u * (s24 >> 12) + 62303u) & 0xFFFFu;
+            const vec4 v0 = vec4(prq3_e2m1(w0), prq3_e2m1(w0 >> 4), prq3_e2m1(w0 >> 8), prq3_e2m1(w0 >> 12));
+            const vec4 v1 = vec4(prq3_e2m1(w1), prq3_e2m1(w1 >> 4), prq3_e2m1(w1 >> 8), prq3_e2m1(w1 >> 12));
+            const float dl = prq3_e4m3_scale(uint(data_a[ibi].d));
+            acc[i] += (dot(bv0, v0) + dot(bv1, v1)) * dl;
+        }
+        ib += ib_step;
+        yidx += step_cols / 4u;
+    }
+}
 #else
 void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
     rows_dot_generic(ib_first, b_base, lane, acc);
